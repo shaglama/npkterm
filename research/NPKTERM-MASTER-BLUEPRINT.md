@@ -75,7 +75,7 @@ Verified directly via C `sizeof` / constant extraction on x86_64 Linux LP64:
 2. **Kitty Graphics Protocol (`APC G <k=v,...> ; <base64> ST`)**: Supports `a=t/T/p/d/q`, `f=24` (RGB), `f=32` (RGBA), and `f=100` (PNG decoded via pure-Nitpick **`npkimg`**!), `z`-index layering under/over text cells, cell-clipped sub-rectangles, and `64 MiB` total per-tab GPU/CPU texture eviction LRU ([Kitty Graphics Spec](https://sw.kovidgoyal.net/kitty/graphics-protocol/)).
 3. **`OSC 133` FinalTerm Semantic Prompts & `npkc`/`NIKOS` Click-to-Source**:
    - Tracks `OSC 133 ; A` (prompt start), `B` (command input start), `C` (command output start), and `D ; <exit_code>` (command finished — painting a subtle green/red gutter pill per command block and enabling `Ctrl+Shift+Up/Down` jump-between-prompts and 1-click "Copy Last Command Output"!).
-   - Incremental zero-regex line scanner recognizes `path/to/file.npk:line:col` diagnostics from `npkc`, `NIKOS`, and `npkprove`, turning them into clickable links that jump directly to the exact line/column in `nitpick-ide`'s `CodeEditorAnvil`!
+   - Incremental zero-regex line scanner recognizes `path/to/file.npk:line:col` diagnostics from `npkc`, `NIKOS`, and `npkprove`, turning them into clickable links that jump directly to the exact line/column in `nitpick-ide`'s `IdeCodeEditorAnvil`!
 4. **Procedural Pixel-Exact Box-Drawing, Braille & Powerline Renderer**:
    - `U+2500..U+257F` (Box Drawing), `U+2580..U+259F` (Block Elements), `U+2800..U+28FF` (Braille 2x4 dot matrices used by terminal sparklines/charts!), and `U+E0B0..U+E0D4` (Powerline arrows/dividers) are synthesized procedurally at exact integer pixel cell edges—eliminating inter-row hairline gaps and missing-glyph tofu across every font, on both `npkvulkan` and `npkrender-fb`!
 
@@ -95,8 +95,11 @@ npkterm/
 ├── scripts/
 │   ├── build.sh                             # npkc --extra-picky=no-wildx builder (libnpkterm + standalone npkterm-app)
 │   ├── verify_seed.sh                       # Phase-0 seed -O0/-O2 parity + NIKOS SAFE gate
+│   ├── verify_nikos_all.sh                  # NIKOS & npkprove gate across all 11 ports
 │   └── run_headless_term_ci.sh              # vttest, Ghostty/Kitty CVE regression, 500 MiB/s parser throughput & pixel-golden CI
 ├── src/
+│   ├── bin/
+│   │   └── npkterm_app.npk                  # WP-TRM-23: Standalone npkterm-app executable
 │   ├── contracts/
 │   │   ├── term_types.npk                   # PORT-TRM-01: TermCell (16B), CellAttrs, ColorSpec, CursorShape, TermModeFlags, TermLimits, ETrm*
 │   │   └── vt_actions.npk                   # PORT-TRM-02: VtAction algebraic union (PrintScalar, ExecuteC0, CsiDispatch, OscDispatch, ApcKittyGfx)
@@ -104,6 +107,8 @@ npkterm/
 │   │   └── linux_pty_pidfd.npk              # PORT-TRM-03: Zero-libc /dev/ptmx + TIOCGPTPEER + TIOCSWINSZ + pidfd_open + 256 KiB coalesced epoll reader
 │   ├── parser/
 │   │   ├── vt500_state_machine.npk          # PORT-TRM-04: Total-function 14-state VT500/UTF-8 parser (8-bit C1 blocked, <=32 CSI params, <=64KiB OSC)
+│   │   ├── query_firewall.npk               # PORT-TRM-05: Zero-reflection query policy & write-only OSC 52
+│   │   ├── rep_sync_guard.npk               # PORT-TRM-05: clamp_csi_rep_count & decset2026_sync_expired
 │   │   └── security_firewall.npk            # PORT-TRM-05: CVE-2026-26982 paste/drop sanitizer, zero-reflection query guard, REP clamp, DECSET 2026 100ms watchdog
 │   ├── grid/
 │   │   ├── cell_grid_reflow.npk             # PORT-TRM-06: Primary + Alt (1049) screens, UAX #29 cluster pool, wcwidth, soft-wrap reflow & row-dirty bitmask
@@ -113,6 +118,8 @@ npkterm/
 │   │   ├── kitty_graphics_canvas.npk        # PORT-TRM-09: Pre-alloc GHSA-mhff-mv4q-fp63 validator + npkimg PNG/RGB/RGBA inline placement LRU
 │   │   └── osc133_ide_links.npk             # PORT-TRM-10: OSC 133 A/B/C/D prompt blocks, zero-DNS OSC 7, unspoofed OSC 8 & npkc/NIKOS diagnostic linker
 │   └── widget/
+│       ├── procedural_glyphs.npk            # PORT-TRM-11: draw_procedural_box_braille_powerline
+│       ├── row_renderer.npk                 # WP-TRM-21: Row-dirty npkrender-gui renderer & cell shaper
 │       └── terminal_anvil.npk               # PORT-TRM-11: npkgui TerminalAnvil widget + procedural Box/Braille/Powerline renderer + AT-SPI2 Role.Terminal
 └── tests/
     ├── test_vt500_and_cve_firewall.npk      # CVE-2026-26982, GHSA-mhff-mv4q-fp63, CVE-2022-45063, C1 smuggling, REP 2B & DECSET 2026 timeout proofs
@@ -127,13 +134,13 @@ npkterm/
 | **`PORT-TRM-02`** | `src/contracts/vt_actions.npk` | `VtAction`, `CsiParams32`, `PromptZone` (`OSC 133`), `DiagLinkSpan` | `PORT-TRM-04..11` |
 | **`PORT-TRM-03`** | `src/pty_linux/linux_pty_pidfd.npk` | `LinuxPtySession` (`TIOCGPTPEER`, `TIOCSWINSZ`, `pidfd_open`, `epoll` coalescer) | `PORT-TRM-11`, `nitpick-ide` |
 | **`PORT-TRM-04`** | `src/parser/vt500_state_machine.npk` | `VtParser14` (`feed_bytes` total function, UTF-8 DFA, 7-bit-only control entry) | `PORT-TRM-05..11` |
-| **`PORT-TRM-05`** | `src/parser/security_firewall.npk` | `is_safe_bracketed_paste_byte`, `is_safe_paste_scalar`, `sanitize_paste_payload`, `clamp_csi_rep_count`, `decset2026_sync_expired` | `PORT-TRM-08`, `PORT-TRM-11` |
+| **`PORT-TRM-05`** | `src/parser/security_firewall.npk`, `src/parser/query_firewall.npk`, `src/parser/rep_sync_guard.npk` | `is_safe_bracketed_paste_byte`, `is_safe_paste_scalar`, `sanitize_paste_payload`, `clamp_csi_rep_count`, `decset2026_sync_expired` | `PORT-TRM-08`, `PORT-TRM-11` |
 | **`PORT-TRM-06`** | `src/grid/cell_grid_reflow.npk` | `TermScreenGrid`, `RowClusterPool`, `resize_with_reflow`, `take_dirty_rows` | `PORT-TRM-07..11` |
 | **`PORT-TRM-07`** | `src/grid/lz4_scrollback.npk` | `Lz4ScrollbackRing` (`2,048` hot + `100,000` cold `npkcompress` rows + incremental search) | `PORT-TRM-11` |
 | **`PORT-TRM-08`** | `src/protocols/kitty_kbd_mouse.npk` | `encode_key_kitty_or_legacy`, `encode_mouse_sgr1006`, `encode_inband_resize_2048` | `PORT-TRM-11` |
 | **`PORT-TRM-09`** | `src/protocols/kitty_graphics_canvas.npk` | `validate_kitty_gfx_payload`, `KittyImageAtlas` (`npkimg` PNG/RGBA -> `npkrender-gui` image cache) | `PORT-TRM-11` |
 | **`PORT-TRM-10`** | `src/protocols/osc133_ide_links.npk` | `Osc133Tracker`, `osc7_parse_local_cwd`, `scan_npk_diagnostic_links` | `PORT-TRM-11`, `nitpick-ide` |
-| **`PORT-TRM-11`** | `src/widget/terminal_anvil.npk` | `TerminalAnvil` (`npkgui` widget), `draw_procedural_box_braille_powerline`, `npkterm-app` | `npkgui`, `nitpick-ide`, desktop users |
+| **`PORT-TRM-11`** | `src/widget/terminal_anvil.npk`, `src/widget/procedural_glyphs.npk`, `src/bin/npkterm_app.npk` | `TerminalAnvil` (`npkgui` widget), `draw_procedural_box_braille_powerline`, `npkterm-app` | `npkgui`, `nitpick-ide`, desktop users |
 
 ## 5. Parallel 26-Work-Package Execution Matrix (`WP-TRM-01..26`, 6 Concurrent Tracks)
 
@@ -144,34 +151,36 @@ npkterm/
 - **Track E (`WP-TRM-20..23`) — Procedural Box/Braille/Powerline Renderer, `npkrender-gui` `TerminalAnvil` & `npkbus` AT-SPI2**
 - **Track F (`WP-TRM-24..26`) — NIKOS / `npkprove` Soundness Proofs, `vttest`/CVE Suite & `500 MiB/s` Throughput CI**
 
-| WP ID | Track | Work Package Title | Primary Deliverables | Prerequisites | Verification Gate |
-| :--- | :---: | :--- | :--- | :--- | :--- |
-| **`WP-TRM-01`** | A | Skeleton Init & `16`-Byte `TermCell` Contracts (`PORT-TRM-01`, `02`) | `nitpick.toml`, `src/contracts/term_types.npk` (`sizeof(TermCell) == 16`), `src/contracts/vt_actions.npk` | Repo `35ef4e3` | `AT-TRM-01` |
-| **`WP-TRM-02`** | A | Zero-Libc Linux `/dev/ptmx` + `TIOCGPTPEER` Spawner (`PORT-TRM-03`) | `TIOCSPTLCK` (`0x40045431`), atomic `TIOCGPTPEER` (`0x00005441`), `setsid`, `TIOCSCTTY` (`0x0000540E`), env sanitizer | `WP-TRM-01` | `AT-TRM-02` |
-| **`WP-TRM-03`** | A | `pidfd_open` Child Monitor & `TIOCSWINSZ` Pixel/Cell Resizer | Syscall `434` `pidfd_open` `epoll` exit reaper, exit code read with `waitid(P_PIDFD, ..., WEXITED)` (`247` on x86_64; `0` `SIGCHLD` races!) + `8`-byte `winsize` (`0x00005414`) | `WP-TRM-02` | `AT-TRM-02` |
-| **`WP-TRM-04`** | A | `256 KiB` Coalesced Non-Blocking PTY Reader & Write Ring | Frame-budgeted (`<= 4 ms`) PTY burst reader that keeps up with the kernel line discipline (`>= 80%` of a read-and-discard loop) without starving `60/120 Hz` UI redraw | `WP-TRM-03` | `AT-TRM-03` |
-| **`WP-TRM-05`** | B | Total-Function 14-State VT500 + UTF-8 DFA (`PORT-TRM-04`) | Table-driven Paul Williams parser, well-formed UTF-8 (`U+FFFD` replacement), 8-bit C1 (`0x80..0x9F`) rejection | `WP-TRM-01` | `AT-TRM-04` |
-| **`WP-TRM-06`** | B | Bounded `CsiParams32` (`:` Subparams) & `64 KiB` OSC/DCS/APC Framing | SGR `4:3` curly underline / `38:2::r:g:b` truecolor subparameter support (empty colour-space id; the widespread `38:2:r:g:b` form is accepted too) + hard `64 KiB` string accumulator cap | `WP-TRM-05` | `AT-TRM-04` |
-| **`WP-TRM-07`** | B | `CVE-2026-26982` Paste/Drop Sanitizer & Multiline Confirm (`PORT-TRM-05`) | `is_safe_bracketed_paste_byte` stripping `ESC`/`Ctrl+C`/`DEL`/NUL and `is_safe_paste_scalar` dropping decoded C1 on paste & drop + multiline preview bar | `WP-TRM-05` | `AT-TRM-05` |
-| **`WP-TRM-08`** | B | Zero-Reflection Query Firewall & `OSC 52` Write-Only Toast Policy | Drops `OSC 50`/title/palette string queries (`CVE-2022-45063`), safe numeric `DA1`/`DSR`/`DECRQSS`, `OSC 52` read blocked | `WP-TRM-06` | `AT-TRM-06` |
-| **`WP-TRM-09`** | B | `CSI n b` (`REP`) Clamper & `DECSET 2026` `100 ms` Sync Watchdog | `clamp_csi_rep_count` (`<= rows * cols`) + `decset2026_sync_expired` auto-flush on stalled TUI frames | `WP-TRM-06` | `AT-TRM-07` |
-| **`WP-TRM-10`** | C | Primary + Alternate (`DECSET 1049`) Grids & Cursor/Scroll-Region Engine | `DECSTBM` top/bottom margins, origin mode (`DECOM`), insert/replace, `DECSC`/`DECRC` cursor save, tab stops | `WP-TRM-06` | `AT-TRM-08` |
-| **`WP-TRM-11`** | C | Unicode 18 `wcwidth` & `RowClusterPool` UAX #29 Grapheme Side-Table | East Asian Wide (`2`-cell), combining marks (`0`-cell), ZWJ emoji & VS15/VS16 width promotion (`PORT-TRM-06`) | `WP-TRM-10` | `AT-TRM-09` |
-| **`WP-TRM-12`** | C | Logical-Line Soft-Wrap Reflow & Selection Anchor Preservation | Lossless `cols` shrink/expand reflowing wrapped lines, cursor `(row, col)`, and active text selections | `WP-TRM-11` | `AT-TRM-10` |
-| **`WP-TRM-13`** | C | `Lz4ScrollbackRing` (`2,048` Hot + `100,000` `npkcompress` Cold Rows, `PORT-TRM-07`) | `64`-row LZ4 block compression (`4x–8x` RAM savings), 4-page LRU decode cache & kinetic scroll viewport | `WP-TRM-12` | `AT-TRM-11` |
-| **`WP-TRM-14`** | C | Incremental Scrollback Substring Search & Match Highlighter | Forward/backward case-smart UTF-8 search across hot & LZ4-compressed cold scrollback pages | `WP-TRM-13` | `AT-TRM-11` |
-| **`WP-TRM-15`** | D | Kitty Keyboard Protocol (`CSI > flags u`) & Dual 16-Deep Stacks (`PORT-TRM-08`) | Full 5-flag Kitty progressive enhancement + independent main/alt stacks auto-popped on alt-screen exit | `WP-TRM-10` | `AT-TRM-12` |
-| **`WP-TRM-16`** | D | SGR `1006` Cell/Pixel (`1016`) Mouse, `DECSET 2004` & `2048` In-Band Resize | Drag/motion/wheel encoding, Shift-bypass selection in TUIs, and Ghostty-compatible `CSI 48 ; rows ; cols ; height_px ; width_px t` resize | `WP-TRM-07`, `WP-TRM-15` | `AT-TRM-12` |
-| **`WP-TRM-17`** | D | `GHSA-mhff-mv4q-fp63` Pre-Alloc Kitty Graphics Validator & `npkimg` Atlas (`PORT-TRM-09`) | `validate_kitty_gfx_payload` (`<= 8192x8192`, `<= 64 MiB`, SHM bounds, `t=f/t` off by default) + PNG/RGBA placement LRU | `WP-TRM-06`, `WP-TRM-10` | `AT-TRM-13` |
-| **`WP-TRM-18`** | D | `OSC 133` (`A/B/C/D`) Semantic Prompts & Zero-DNS `OSC 7` CWD (`PORT-TRM-10`) | Exit-status gutter pills, `Ctrl+Shift+Up/Down` prompt jump, "Copy Command Output" & `uname`-matched `OSC 7` | `WP-TRM-10` | `AT-TRM-14` |
-| **`WP-TRM-19`** | D | Unspoofed `OSC 8` Hyperlinks & `npkc`/`NIKOS`/`npkprove` Diagnostic Scanner | Full-URI hover preview -> `npkbus` `OpenURI` portal (`CVE-2025-43929` safe!) + 1-click `file.npk:line:col` IDE jump | `WP-TRM-18` | `AT-TRM-15` |
-| **`WP-TRM-20`** | E | Procedural Pixel-Exact Box-Drawing, Block, Braille & Powerline Synthesizer | `U+2500..259F`, `U+2800..28FF`, `U+E0B0..E0D4` crisp integer-snapped vector geometry (zero font gaps/tofu!) | `WP-TRM-01` | `AT-TRM-16` |
-| **`WP-TRM-21`** | E | Row-Dirty `npkrender-gui` Renderer & `npktext-bidi`/`shape` Cell Shaper | Per-row dirty bitmask + BiDi/HarfBuzz-parity shaping + curly/colored underlines + Vulkan/Framebuffer parity | `WP-TRM-11`, `WP-TRM-20` | `AT-TRM-17` |
-| **`WP-TRM-22`** | E | `TerminalAnvil` (`npkgui` Widget, `PORT-TRM-11`), Tabs/Splits & `npkbus` AT-SPI2 | Embeddable IDE/desktop widget, primary/clipboard X11/Wayland selection, IME preedit & `Role.Terminal` screen-reader | `WP-TRM-04`, `WP-TRM-07..09`, `WP-TRM-14`, `WP-TRM-16`, `WP-TRM-17`, `WP-TRM-19`, `WP-TRM-21` | `AT-TRM-18`, `AT-TRM-19` |
-| **`WP-TRM-23`** | E | Standalone `npkterm-app` Binary & Live `npkvulkan -> npkrender-fb` Failover | Zero-C Linux desktop terminal executable surviving mid-session GPU driver fault without losing shell PTY! | `WP-TRM-22` | `AT-TRM-20` |
-| **`WP-TRM-24`** | F | NIKOS & `npkprove` Formal Soundness Gate Across All 11 Ports | `SROA -> ikos-pp -> ikos-analyzer` `0` errors / `0` warnings across parser, firewall, grid, scrollback & protocols | `WP-TRM-01..23` | `AT-TRM-21` |
-| **`WP-TRM-25`** | F | `1,000,000`-Byte Adversarial Fuzz, `vttest` Conformance & `-O0 == -O2` Gate | Random/structured ANSI+Kitty fuzzer (`0` panics) + `vttest` cursor/wrap/charset suite + `-O0/-O2` grid parity | `WP-TRM-24` | `AT-TRM-08`, `AT-TRM-21` |
-| **`WP-TRM-26`** | F | Release Packaging, `nitpick-ide` Integration Guide & `run_headless_term_ci.sh` | Complete `README.md`, `roadmap/MILESTONES.md`, and deterministic headless Linux CI runner | `WP-TRM-25` | `AT-TRM-22` |
+A WP writes only the files its row names, plus a unit test of its own at `tests/unit/<WP ID>.npk`. Where rows share a file (`part 1`, `part 2`, ...), each part depends on the one before it, so two of them never run at the same time.
+
+| WP ID | Track | Work Package Title | Exclusive Writable File(s) | Primary Deliverables | Prerequisites | Verification Gate |
+| :--- | :---: | :--- | :--- | :--- | :--- | :--- |
+| **`WP-TRM-01`** | A | Skeleton Init & `16`-Byte `TermCell` Contracts (`PORT-TRM-01`, `02`) | `nitpick.toml`, `scripts/build.sh`, `scripts/verify_seed.sh`, `src/contracts/term_types.npk`, `src/contracts/vt_actions.npk` | `nitpick.toml`, `src/contracts/term_types.npk` (`sizeof(TermCell) == 16`), `src/contracts/vt_actions.npk` | Repo `35ef4e3` | `AT-TRM-01` |
+| **`WP-TRM-02`** | A | Zero-Libc Linux `/dev/ptmx` + `TIOCGPTPEER` Spawner (`PORT-TRM-03`) | `src/pty_linux/linux_pty_pidfd.npk` (part 1) | `TIOCSPTLCK` (`0x40045431`), atomic `TIOCGPTPEER` (`0x00005441`), `setsid`, `TIOCSCTTY` (`0x0000540E`), env sanitizer | `WP-TRM-01` | `AT-TRM-02` |
+| **`WP-TRM-03`** | A | `pidfd_open` Child Monitor & `TIOCSWINSZ` Pixel/Cell Resizer | `src/pty_linux/linux_pty_pidfd.npk` (part 2) | Syscall `434` `pidfd_open` `epoll` exit reaper, exit code read with `waitid(P_PIDFD, ..., WEXITED)` (`247` on x86_64; `0` `SIGCHLD` races!) + `8`-byte `winsize` (`0x00005414`) | `WP-TRM-02` | `AT-TRM-02` |
+| **`WP-TRM-04`** | A | `256 KiB` Coalesced Non-Blocking PTY Reader & Write Ring | `src/pty_linux/linux_pty_pidfd.npk` (part 3), `tests/test_linux_pty_tiocgptpeer.npk` | Frame-budgeted (`<= 4 ms`) PTY burst reader that keeps up with the kernel line discipline (`>= 80%` of a read-and-discard loop) without starving `60/120 Hz` UI redraw | `WP-TRM-03` | `AT-TRM-03` |
+| **`WP-TRM-05`** | B | Total-Function 14-State VT500 + UTF-8 DFA (`PORT-TRM-04`) | `src/parser/vt500_state_machine.npk` (part 1) | Table-driven Paul Williams parser, well-formed UTF-8 (`U+FFFD` replacement), 8-bit C1 (`0x80..0x9F`) rejection | `WP-TRM-01` | `AT-TRM-04` |
+| **`WP-TRM-06`** | B | Bounded `CsiParams32` (`:` Subparams) & `64 KiB` OSC/DCS/APC Framing | `src/parser/vt500_state_machine.npk` (part 2) | SGR `4:3` curly underline / `38:2::r:g:b` truecolor subparameter support (empty colour-space id; the widespread `38:2:r:g:b` form is accepted too) + hard `64 KiB` string accumulator cap | `WP-TRM-05` | `AT-TRM-04` |
+| **`WP-TRM-07`** | B | `CVE-2026-26982` Paste/Drop Sanitizer & Multiline Confirm (`PORT-TRM-05`) | `src/parser/security_firewall.npk` | `is_safe_bracketed_paste_byte` stripping `ESC`/`Ctrl+C`/`DEL`/NUL and `is_safe_paste_scalar` dropping decoded C1 on paste & drop + multiline preview bar | `WP-TRM-05` | `AT-TRM-05` |
+| **`WP-TRM-08`** | B | Zero-Reflection Query Firewall & `OSC 52` Write-Only Toast Policy | `src/parser/query_firewall.npk` | Drops `OSC 50`/title/palette string queries (`CVE-2022-45063`), safe numeric `DA1`/`DSR`/`DECRQSS`, `OSC 52` read blocked | `WP-TRM-06` | `AT-TRM-06` |
+| **`WP-TRM-09`** | B | `CSI n b` (`REP`) Clamper & `DECSET 2026` `100 ms` Sync Watchdog | `src/parser/rep_sync_guard.npk` | `clamp_csi_rep_count` (`<= rows * cols`) + `decset2026_sync_expired` auto-flush on stalled TUI frames | `WP-TRM-06` | `AT-TRM-07` |
+| **`WP-TRM-10`** | C | Primary + Alternate (`DECSET 1049`) Grids & Cursor/Scroll-Region Engine | `src/grid/cell_grid_reflow.npk` (part 1) | `DECSTBM` top/bottom margins, origin mode (`DECOM`), insert/replace, `DECSC`/`DECRC` cursor save, tab stops | `WP-TRM-06` | `AT-TRM-08` |
+| **`WP-TRM-11`** | C | Unicode 18 `wcwidth` & `RowClusterPool` UAX #29 Grapheme Side-Table | `src/grid/cell_grid_reflow.npk` (part 2) | East Asian Wide (`2`-cell), combining marks (`0`-cell), ZWJ emoji & VS15/VS16 width promotion (`PORT-TRM-06`) | `WP-TRM-10` | `AT-TRM-09` |
+| **`WP-TRM-12`** | C | Logical-Line Soft-Wrap Reflow & Selection Anchor Preservation | `src/grid/cell_grid_reflow.npk` (part 3) | Lossless `cols` shrink/expand reflowing wrapped lines, cursor `(row, col)`, and active text selections | `WP-TRM-11` | `AT-TRM-10` |
+| **`WP-TRM-13`** | C | `Lz4ScrollbackRing` (`2,048` Hot + `100,000` `npkcompress` Cold Rows, `PORT-TRM-07`) | `src/grid/lz4_scrollback.npk` (part 1) | `64`-row LZ4 block compression (`4x–8x` RAM savings), 4-page LRU decode cache & kinetic scroll viewport | `WP-TRM-12` | `AT-TRM-11` |
+| **`WP-TRM-14`** | C | Incremental Scrollback Substring Search & Match Highlighter | `src/grid/lz4_scrollback.npk` (part 2), `tests/test_grid_reflow_and_lz4.npk` | Forward/backward case-smart UTF-8 search across hot & LZ4-compressed cold scrollback pages | `WP-TRM-13` | `AT-TRM-11` |
+| **`WP-TRM-15`** | D | Kitty Keyboard Protocol (`CSI > flags u`) & Dual 16-Deep Stacks (`PORT-TRM-08`) | `src/protocols/kitty_kbd_mouse.npk` (part 1) | Full 5-flag Kitty progressive enhancement + independent main/alt stacks auto-popped on alt-screen exit | `WP-TRM-10` | `AT-TRM-12` |
+| **`WP-TRM-16`** | D | SGR `1006` Cell/Pixel (`1016`) Mouse, `DECSET 2004` & `2048` In-Band Resize | `src/protocols/kitty_kbd_mouse.npk` (part 2) | Drag/motion/wheel encoding, Shift-bypass selection in TUIs, and Ghostty-compatible `CSI 48 ; rows ; cols ; height_px ; width_px t` resize | `WP-TRM-07`, `WP-TRM-15` | `AT-TRM-12` |
+| **`WP-TRM-17`** | D | `GHSA-mhff-mv4q-fp63` Pre-Alloc Kitty Graphics Validator & `npkimg` Atlas (`PORT-TRM-09`) | `src/protocols/kitty_graphics_canvas.npk` | `validate_kitty_gfx_payload` (`<= 8192x8192`, `<= 64 MiB`, SHM bounds, `t=f/t` off by default) + PNG/RGBA placement LRU | `WP-TRM-06`, `WP-TRM-10` | `AT-TRM-13` |
+| **`WP-TRM-18`** | D | `OSC 133` (`A/B/C/D`) Semantic Prompts & Zero-DNS `OSC 7` CWD (`PORT-TRM-10`) | `src/protocols/osc133_ide_links.npk` (part 1) | Exit-status gutter pills, `Ctrl+Shift+Up/Down` prompt jump, "Copy Command Output" & `uname`-matched `OSC 7` | `WP-TRM-10` | `AT-TRM-14` |
+| **`WP-TRM-19`** | D | Unspoofed `OSC 8` Hyperlinks & `npkc`/`NIKOS`/`npkprove` Diagnostic Scanner | `src/protocols/osc133_ide_links.npk` (part 2) | Full-URI hover preview -> `npkbus` `OpenURI` portal (`CVE-2025-43929` safe!) + 1-click `file.npk:line:col` IDE jump | `WP-TRM-18` | `AT-TRM-15` |
+| **`WP-TRM-20`** | E | Procedural Pixel-Exact Box-Drawing, Block, Braille & Powerline Synthesizer | `src/widget/procedural_glyphs.npk` | `U+2500..259F`, `U+2800..28FF`, `U+E0B0..E0D4` crisp integer-snapped vector geometry (zero font gaps/tofu!) | `WP-TRM-01` | `AT-TRM-16` |
+| **`WP-TRM-21`** | E | Row-Dirty `npkrender-gui` Renderer & `npktext-bidi`/`shape` Cell Shaper | `src/widget/row_renderer.npk`, `tests/test_procedural_glyphs_golden.npk` | Per-row dirty bitmask + BiDi/HarfBuzz-parity shaping + curly/colored underlines + Vulkan/Framebuffer parity | `WP-TRM-11`, `WP-TRM-20` | `AT-TRM-17` |
+| **`WP-TRM-22`** | E | `TerminalAnvil` (`npkgui` Widget, `PORT-TRM-11`), Tabs/Splits & `npkbus` AT-SPI2 | `src/widget/terminal_anvil.npk` | Embeddable IDE/desktop widget, primary/clipboard X11/Wayland selection, IME preedit & `Role.Terminal` screen-reader | `WP-TRM-04`, `WP-TRM-07..09`, `WP-TRM-14`, `WP-TRM-16`, `WP-TRM-17`, `WP-TRM-19`, `WP-TRM-21` | `AT-TRM-18`, `AT-TRM-19` |
+| **`WP-TRM-23`** | E | Standalone `npkterm-app` Binary & Live `npkvulkan -> npkrender-fb` Failover | `src/bin/npkterm_app.npk` | Zero-C Linux desktop terminal executable surviving mid-session GPU driver fault without losing shell PTY! | `WP-TRM-22` | `AT-TRM-20` |
+| **`WP-TRM-24`** | F | NIKOS & `npkprove` Formal Soundness Gate Across All 11 Ports | `scripts/verify_nikos_all.sh` | `SROA -> ikos-pp -> ikos-analyzer` `0` errors / `0` warnings across parser, firewall, grid, scrollback & protocols | `WP-TRM-01..23` | `AT-TRM-21` |
+| **`WP-TRM-25`** | F | `1,000,000`-Byte Adversarial Fuzz, `vttest` Conformance & `-O0 == -O2` Gate | `tests/test_vt500_and_cve_firewall.npk` | Random/structured ANSI+Kitty fuzzer (`0` panics) + `vttest` cursor/wrap/charset suite + `-O0/-O2` grid parity | `WP-TRM-24` | `AT-TRM-08`, `AT-TRM-21` |
+| **`WP-TRM-26`** | F | Release Packaging, `nitpick-ide` Integration Guide & `run_headless_term_ci.sh` | `README.md`, `roadmap/MILESTONES.md`, `scripts/run_headless_term_ci.sh` | Complete `README.md`, `roadmap/MILESTONES.md`, and deterministic headless Linux CI runner | `WP-TRM-25` | `AT-TRM-22` |
 
 ## 6. Verbatim Live-Verified Phase-0 Seed (`src/seed/npkterm_seed.npk`)
 
