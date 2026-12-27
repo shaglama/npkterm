@@ -5,7 +5,7 @@ Date: 2026-12-27
 
 - **Upstream Repository**: `https://github.com/shaglama/npkterm` (skeleton commit `35ef4e31a1e71df5e192f5c39d3d21c60255e157`)
 - **Ecosystem Build Tier**: `Tier 3` (Linux-only)
-- **Scope**: `26` Work Packages | `11` Frozen Interface Ports | `22` Acceptance Gates
+- **Scope**: `28` Work Packages | `11` Frozen Interface Ports | `24` Acceptance Gates
 
 ## Included Blueprints
 - `research/NPKTERM-MASTER-BLUEPRINT.md`

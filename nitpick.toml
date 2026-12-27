@@ -7,7 +7,7 @@
 [project]
 name        = "npkterm"
 version     = "0.1.0"
-description = "Zero-libc Linux TIOCGPTPEER + pidfd_open PTY, 14-state VT/Kitty firewall, LZ4 scrollback & OSC 133"
+description = "Zero-libc Linux TIOCGPTPEER PTY, 14-state VT/Kitty firewall, LZ4 scrollback & OSC 133"
 authors     = ["Randy"]
 target      = "library"
 
@@ -33,9 +33,9 @@ lld-flags     = ["-static"]
 #   npkrender-gui
 #   npkcompress
 #   npkimg
-#   npktext-bidi
 #   npktext-shape
-#   npkbus
+#   npkbus         (only src/bin/npkterm_app.npk; the widget library raises events and does not import it)
+# npktext-bidi is not a dependency of the first release: implicit BiDi reordering of rows is deferred (blueprint section 3.7).
 [dependencies]
 
 # Compile, link, run, exit 0. Add a table for each suite as its directory gets its first test, not before.
