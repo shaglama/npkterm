@@ -1,0 +1,109 @@
+// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npkterm (shaglama/npkterm, Linux-only).
+mod:npkterm_seed;
+
+pub fixed int64:IOCTL_TIOCSPTLCK  = 1074025521i64; // 0x40045431 (LP64 verified)
+pub fixed int64:IOCTL_TIOCGPTN    = 2147767344i64; // 0x80045430 (LP64 verified)
+pub fixed int64:IOCTL_TIOCGPTPEER = 21569i64;      // 0x00005441 (Linux 4.13+ race-free slave fd!)
+pub fixed int64:IOCTL_TIOCSWINSZ  = 21524i64;      // 0x00005414 (struct winsize = 8 bytes)
+
+// 1. Pre-Allocation Kitty Graphics Protocol Geometry & SHM Bounds Validator (defeats Ghostty GHSA-mhff-mv4q-fp63 4-GiB DoS & SHM OOB!).
+pub func:validate_kitty_gfx_payload = bool(int64:width_px, int64:height_px, int64:bpp, int64:shm_off, int64:shm_total_bytes, int64:max_image_bytes) pure never fails {
+    if ((width_px < 1i64) || (width_px > 8192i64)) { pass false; }
+    if ((height_px < 1i64) || (height_px > 8192i64)) { pass false; }
+    if ((bpp != 1i64) && (bpp != 2i64) && (bpp != 3i64) && (bpp != 4i64)) { pass false; }
+    int64:cap = is (max_image_bytes < 0i64) : 0i64 : (is (max_image_bytes > 67108864i64) : 67108864i64 : max_image_bytes);
+    int64:req_bytes = (width_px * height_px) * bpp;
+    if (req_bytes > cap) { pass false; }
+    if ((shm_off < 0i64) || (shm_total_bytes < req_bytes)) { pass false; }
+    if (shm_off > (shm_total_bytes - req_bytes)) { pass false; }
+    pass true;
+};
+
+// 2. Hardened Bracketed-Paste (`DECSET 2004`) Byte Sanitizer (defeats Ghostty CVE-2026-26982 raw ESC / Ctrl+C paste RCE!).
+// Allows printable UTF-8 (`>= 0x20`, excluding `0x7F` DEL), `\t` (`0x09`), and `\n` (`0x0A`, when `allow_multiline == true`);
+// strips `0x1B` ESC (preventing `\x1b[201~` breakout!), `0x03` ETX (Ctrl+C), NUL and every other C0 control.
+// Bytes `>= 0x80` pass here: whether one belongs to a character or to a C1 control is only known after UTF-8 decoding,
+// so the paste path MUST also run `is_safe_paste_scalar` on each decoded scalar and drop bytes that do not decode.
+pub func:is_safe_bracketed_paste_byte = bool(uint8:b, bool:allow_multiline) pure never fails {
+    if (b == 9u8) { pass true; }
+    if (b == 10u8) { pass allow_multiline; }
+    if ((b < 32u8) || (b == 127u8)) { pass false; }
+    pass true;
+};
+
+// Decoded-scalar half of the paste sanitizer: C1 controls (`U+0080..U+009F`, 8-bit CSI/OSC/DCS), surrogates and out-of-range values drop.
+pub func:is_safe_paste_scalar = bool(uint32:cp, bool:allow_multiline) pure never fails {
+    if (cp == 9u32) { pass true; }
+    if (cp == 10u32) { pass allow_multiline; }
+    if ((cp < 32u32) || (cp == 127u32)) { pass false; }
+    if ((cp >= 128u32) && (cp <= 159u32)) { pass false; }
+    if ((cp >= 55296u32) && (cp <= 57343u32)) { pass false; }
+    pass (cp <= 1114111u32);
+};
+
+// 3. `CSI n b` (`REP`) Repeat & `DECSET 2026` Synchronized-Output Watchdog Clamper (defeats 2-billion-cell OOM & hung TUI freeze!).
+pub func:clamp_csi_rep_count = int64(int64:raw_param, int64:grid_max_cells) pure never fails {
+    int64:gmax = is (grid_max_cells < 1i64) : 1i64 : (is (grid_max_cells > 65536i64) : 65536i64 : grid_max_cells);
+    if (raw_param <= 1i64) { pass 1i64; }
+    if (raw_param > gmax) { pass gmax; }
+    pass raw_param;
+};
+
+pub func:decset2026_sync_expired = bool(bool:sync_active, int64:sync_start_ms, int64:now_ms, int64:timeout_ms) pure never fails {
+    if (!sync_active) { pass false; }
+    int64:tmo = is (timeout_ms < 16i64) : 16i64 : (is (timeout_ms > 500i64) : 500i64 : timeout_ms);
+    // A negative start or a clock that ran backwards counts as expired; past this line `0 <= start <= now`, so the subtraction cannot overflow.
+    if ((sync_start_ms < 0i64) || (now_ms < sync_start_ms)) { pass true; }
+    pass ((now_ms - sync_start_ms) >= tmo);
+};
+
+pub func:nikos_proof_harness = int32() never fails {
+    // 1. Kitty Graphics accepts 512x512 RGBA (1,048,576 B) inside 2 MiB SHM; rejects 8192x8192x4 (256 MiB > 64 MiB cap) and SHM OOB
+    if (!(raw validate_kitty_gfx_payload(512i64, 512i64, 4i64, 4096i64, 2097152i64, 67108864i64))) { pass 1i32; }
+    if (raw validate_kitty_gfx_payload(8192i64, 8192i64, 4i64, 0i64, 536870912i64, 67108864i64)) { pass 2i32; }
+    if (raw validate_kitty_gfx_payload(512i64, 512i64, 4i64, 1500000i64, 2097152i64, 67108864i64)) { pass 3i32; }
+
+    // 2. Paste sanitizer rejects ESC (`27u8`) and Ctrl+C (`3u8`), allows `'A'` (`65u8`) and `\t` (`9u8`)
+    if (raw is_safe_bracketed_paste_byte(27u8, true)) { pass 4i32; }
+    if (raw is_safe_bracketed_paste_byte(3u8, true)) { pass 5i32; }
+    if (!(raw is_safe_bracketed_paste_byte(65u8, false))) { pass 6i32; }
+    // Decoded `U+009B` (8-bit CSI) is dropped; `U+00E9` survives
+    if (raw is_safe_paste_scalar(155u32, true)) { pass 9i32; }
+    if (!(raw is_safe_paste_scalar(233u32, true))) { pass 10i32; }
+
+    // 3. `CSI 2000000000 b` clamps to `grid_max_cells` (`240 * 80 = 19200`), and `DECSET 2026` expires at `100 ms`
+    if ((raw clamp_csi_rep_count(2000000000i64, 19200i64)) != 19200i64) { pass 7i32; }
+    if (!(raw decset2026_sync_expired(true, 1000i64, 1120i64, 100i64))) { pass 8i32; }
+    if (raw decset2026_sync_expired(true, 1000i64, 1050i64, 100i64)) { pass 11i32; }
+    // Hostile clock values expire instead of overflowing `now - start`
+    if (!(raw decset2026_sync_expired(true, 0i64 - 9223372036854775807i64, 9223372036854775807i64, 100i64))) { pass 12i32; }
+
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    exit (raw nikos_proof_harness());
+};
+
+// Exit codes: nitpick-libs/PLAYBOOK.md section 3 (DriverLeak = 103 is this stack's own; the PLAYBOOK assigns none).
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
