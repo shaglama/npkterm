@@ -30,7 +30,7 @@ lld-flags     = ["-static"]
 # EMPTY ON PURPOSE. The compiler parses this table but resolves nothing from it yet, and its form is `{ path, version }`,
 # never a git URL (BUILD_REFERENCE.md section 1). This package depends on, and must be built after:
 #   npkgui
-#   npkrender-gui
+#   npkrender-scene
 #   npkcompress
 #   npkimg
 #   npktext-shape
