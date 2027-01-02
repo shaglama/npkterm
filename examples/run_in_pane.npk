@@ -1,0 +1,68 @@
+mod:run_in_pane;
+
+// A window that runs a command in a terminal, says how it has ended, and runs it once more. Build it with `scripts/build.sh -o build examples/run_in_pane.npk`, and put `npkterm-ptyexec` beside it.
+//
+//     run_in_pane.O2 "make test"
+use "../../npkgui/src/api/npkgui_api.npk".*;
+use "../src/api/npkterm_api.npk".*;
+
+struct:Runner = { ShellPane:shell; string:said; };
+impl:Runner:Program = {
+    func:view = NIL(Runner->:self, Ui->:ui) never fails {
+        // What the terminal has told since the last time
+        int64:i = 0i64;
+        while (i < self.shell.term.events.count) decreases (self.shell.term.events.count - i) {
+            TermEvent:e = self.shell.term.events[i];
+            fixed uint8[]:text = raw event_text(@self.shell.term, e);
+            string:s = string_concat(string_from_bytes(text.ptr, text.len), "");
+            if (e.kind == TermEventKind.Ended) { self.said = `It has ended with the code &{e.a}.`; }
+            else if (e.kind == TermEventKind.Source) { self.said = `Line &{e.a} of &{s}`; }        // somebody has clicked on a place in a file
+            else if (e.kind == TermEventKind.Link) { drop wish(ui, WishKind.OpenLink, string_bytes(s), 0i64); }
+            i = i + 1i64;
+        }
+        drop events_are_done(@self.shell.pane.view, @self.shell.term);
+
+        drop title_bar(ui, "Runner", raw frame_of(ui));
+        drop row(ui, 8i64);
+            if (raw main_button(ui, "Once more")) { self.said = ""; drop start_again(ui, @self.shell); }
+            drop label(ui, self.said);
+        drop close_box(ui);
+        drop fill_column(ui, 0i64);
+            discard(raw shell_pane(ui, "Output", @self.shell));
+        drop close_box(ui);
+        pass NIL;
+    };
+    // What the window's loop waits for besides the window, and what is done when something is there
+    func:files = NIL(Runner->:self, List<WaitFile>->:out) never fails { drop shell_files(@self.shell, out); pass NIL; };
+    func:tend = bool(Runner->:self, int64:until) never fails { pass (raw tend_shell(@self.shell, until)); };
+    func:ends = NIL(Runner->:self) never fails { drop end_shell(@self.shell); pass NIL; };
+};
+async func:main = int32(cstring[]:argv) {
+    PtySpawnSpec:what = raw usual_shell(80i64, 24i64);
+    if (argv.len > 1i64) {
+        what.program = "/bin/sh";
+        drop list_push(@what.args, "sh");
+        drop list_push(@what.args, "-c");
+        drop list_push(@what.args, string_concat(string_from_bytes(argv[1i64].ptr, argv[1i64].len), ""));
+    }
+    Runner:r = Runner{ shell: raw new_shell_pane(move(what), raw usual_settings(), USUAL_LIMITS), said: "" };
+    AppDesc:d = raw app_desc("Runner", "org.example.runner");
+    Result<AppEnd>:e = await run_app(@r, @d);
+    if (e.is_error) { exit 1i32; }
+    if (string_bytes(e.value.trouble).len > 0i64) { drop tell_trouble("run_in_pane", e.value.trouble); exit 2i32; }
+    exit 0i32;
+};
+// What nobody has expected ends the program. On the console the terminal has to be given back
+func:failsafe = int32(Error:e) {
+    drop restore_terminal();
+    pick (e) {
+        (EShdKernelSpan, CastRange) { exit 89i32; },
+        (OutOfBounds, IntOverflow, DivByZero, DivOverflow, ShiftRange, LimitViolated, DecreasesViolated, HeapOom, HeapBadRequest, StackExhausted, MachineFault, Unreachable, WildLeak, DriverLeak) { exit 90i32; },
+        (ShapeStaleHandle, ShapeBadRange, ShapeNoSlot, ShapeBadFont, ShapeTooLarge, BidiParaTooLong, BidiNoSlot, BidiStaleHandle, BidiBadRange) { exit 91i32; },
+        (EGpuUnsupported, EGpuLost, EGpuRefused, EGpuOutOfMemory, EVkUnsupported, EVkDeviceLost, EVkOutOfMemory, EVkFailed, EVkContextLost, EVkBadUse, EVkBadPipeline) { exit 92i32; },
+        (EDriverSpawn, EDriverFault, EDriverDeadline, EDriverProtocol, EDriverError, EBridgePoisoned, ERingFull, EShmCreate, EShmSeal, EShmMap, BadPath, DeadlineExceeded) { exit 93i32; },
+        (EBusAddress, EBusAddressTooLong, EBusBadUse, EBusDisconnected, EBusNoBus, EBusPortalUnavailable, EBusSendQueueFull, EBusTooManyPending, EBusTooManyRules, EProcArgs, EProcSpawn, EProcDeadline, EProcWait) { exit 94i32; },
+        (ETrmNoTrampoline, ETrmTooLong, ETrmTty, ETrmSpawn) { exit 95i32; },
+        (*) { exit 99i32; }
+    }
+};

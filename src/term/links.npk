@@ -1,0 +1,193 @@
+mod:links;
+
+// Places in a text that lead somewhere: what a program has marked as a link, addresses of the web, and places in files as compilers write them, like src/main.npk:12:5 and Python's "main.py", line 12. They're looked for only where somebody points, and nothing is ever opened here: the program around the terminal hears of it.
+use "../contracts/term_types.npk".*;
+use "../../../npkgui/src/text/utf8.npk".{put_char};
+use "./chosen.npk".*;
+use "./lines.npk".*;
+use "./strings.npk".{is_good_link};
+use "./term_state.npk".*;
+use "./view.npk".*;
+use "./words.npk".*;
+
+pub fixed int64:MOST_LINK_CELLS = 1024i64;      // of a line: what stands behind them isn't looked at
+pub fixed int64:MOST_LINKS = 8i64;              // in a line
+
+#[derive(Copy)]
+pub enum:LinkKind = { None; Address; Source; };
+// The cells of a line from `from` to before `to`, and the address or the file's name, from `text_from` to before `text_to` of the text. `line` and `col` are 0 where nobody says them
+#[derive(Copy)]
+pub struct:LinkSpan = { LinkKind:kind; int64:from; int64:to; int64:text_from; int64:text_to; int64:line; int64:col; };
+pub struct:Links = { List<LinkSpan>:all; List<uint8>:text; };
+pub func:no_links = Links() never fails { pass Links{ all: raw list_init::<LinkSpan>(4i64), text: raw list_init::<uint8>(64i64) }; };
+
+// --- Characters
+func:is_digit = bool(uint32:c) pure never fails { pass (c >= 48u32) && (c <= 57u32); };
+func:is_letter = bool(uint32:c) pure never fails { pass ((c >= 97u32) && (c <= 122u32)) || ((c >= 65u32) && (c <= 90u32)); };
+func:is_word = bool(uint32:c) pure never fails { pass (raw is_digit(c)) || (raw is_letter(c)) || (c == 95u32) || ((c >= 192u32) && ((c < 8192u32) || (c > 12288u32))); };
+func:is_one_of = bool(uint32:c, string:all) never fails { fixed uint8[]:b = string_bytes(all); int64:i = 0i64; while (i < b.len) decreases (b.len - i) { if ((b[i] => uint32) == c) { pass true; } i = i + 1i64; } pass false; };
+// What a file's name has where nobody has put it in quotes
+func:is_in_path = bool(uint32:c) never fails {
+    if ((c <= 32u32) || ((c >= 127u32) && (c < 161u32))) { pass false; }
+    if ((c >= 8192u32) && (c < 12289u32)) { pass false; }                       // wide spaces, arrows and lines that are drawn
+    pass !(raw is_one_of(c, "\"'`<>|()[]{},;:=*?"));
+};
+func:is_in_address = bool(uint32:c) never fails { pass (c > 32u32) && (c < 127u32) && !(raw is_one_of(c, "\"'`<>|{}^\\")); };
+
+// --- Looking for them. `c` has the first character of each cell that has one, and `at` which cell that is
+struct:Scan = { List<uint32>:c; List<int64>:at; };
+func:char_of = uint32(Scan->:s, int64:i) never fails { pass is ((i >= 0i64) && (i < s.c.count)) : s.c[i] : 0u32; };
+func:stands = bool(Scan->:s, int64:i, string:w) never fails {
+    fixed uint8[]:b = string_bytes(w);
+    int64:k = 0i64;
+    while (k < b.len) decreases (b.len - k) { if ((raw char_of(s, i + k)) != (b[k] => uint32)) { pass false; } k = k + 1i64; }
+    pass true;
+};
+#[derive(Copy)]
+struct:Count = { int64:n; int64:to; };          // a number from 1 on, and where it ends; 0 when there is none
+func:count_at = Count(Scan->:s, int64:from) never fails {
+    int64:i = from;
+    int64:n = 0i64;
+    while ((i < s.c.count) && (i < from + 9i64)) decreases (s.c.count - i) { if (!(raw is_digit(s.c[i]))) { break; } n = (n * 10i64) + ((s.c[i] => int64) - 48i64); i = i + 1i64; }
+    if (raw is_digit(raw char_of(s, i))) { pass Count{ n: 0i64, to: from }; }
+    pass Count{ n: n, to: i };
+};
+// A name with a folder or an ending: neither 12 of 12:30 nor localhost of localhost:8080
+func:is_path = bool(Scan->:s, int64:from, int64:to) never fails {
+    int64:i = to - 1i64;
+    while (i >= from) decreases i {
+        uint32:c = s.c[i];
+        if ((c == 47u32) && (to - from > 1i64)) { pass true; }
+        if ((c == 46u32) && (i > from) && (i + 1i64 < to)) { if (raw is_letter(s.c[i + 1i64])) { pass true; } }
+        i = i - 1i64;
+    }
+    pass (to - from == 8i64) && (raw stands(s, from, "Makefile"));
+};
+func:put_span = NIL(Terminal->:t, WholeLine->:w, Scan->:s, Links->:out, LinkKind:kind, int64:from, int64:to, int64:name_to, int64:line, int64:col) never fails {
+    int64:start = out.text.count;
+    int64:i = from;
+    while (i < name_to) decreases (name_to - i) { drop add_cell_text(t, w.cells[s.at[i]], @out.text); i = i + 1i64; }
+    drop list_push(@out.all, LinkSpan{ kind: kind, from: s.at[from], to: s.at[to - 1i64] + 1i64, text_from: start, text_to: out.text.count, line: line, col: col });
+    pass NIL;
+};
+// Where an address ends. A point, a comma or a bracket behind it belongs to the sentence that it stands in
+func:end_of_address = int64(Scan->:s, int64:from) never fails {
+    int64:to = from;
+    while (to < s.c.count) decreases (s.c.count - to) { if (!(raw is_in_address(s.c[to]))) { break; } to = to + 1i64; }
+    while (to > from) decreases to {
+        uint32:c = s.c[to - 1i64];
+        if (raw is_one_of(c, ".,;:!?*")) { to = to - 1i64; continue; }
+        uint32:opens = is (c == 41u32) : 40u32 : (is (c == 93u32) : 91u32 : 0u32);
+        if (opens == 0u32) { break; }
+        int64:open = 0i64;
+        int64:i = from;
+        while (i < to) decreases (to - i) { if (s.c[i] == opens) { open = open + 1i64; } else if (s.c[i] == c) { open = open - 1i64; } i = i + 1i64; }
+        if (open >= 0i64) { break; }
+        to = to - 1i64;
+    }
+    pass to;
+};
+// All of them in one line, from left to right
+pub func:find_links = NIL(Terminal->:t, WholeLine->:w, Links->:out) never fails {
+    drop list_clear(@out.all);
+    drop list_clear(@out.text);
+    Scan:s = Scan{ c: raw list_init::<uint32>(128i64), at: raw list_init::<int64>(128i64) };
+    int64:i = 0i64;
+    while ((i < w.cells.count) && (i < MOST_LINK_CELLS)) decreases (w.cells.count - i) {
+        TermCell:c = w.cells[i];
+        if ((c.look & SPACER) == 0u16) { drop list_push(@s.c, is ((c.text & CLUSTER) != 0u32) : (raw cluster(@t.words, (c.text & ~CLUSTER) => int64))[0i64] : c.text); drop list_push(@s.at, i); }
+        i = i + 1i64;
+    }
+    int64:free = 0i64;                          // nothing before this one is free any more
+    i = 0i64;
+    while ((i < s.c.count) && (out.all.count < MOST_LINKS)) decreases (s.c.count - i) {
+        uint32:c = s.c[i];
+        if ((c == 104u32) && !(raw is_word(raw char_of(@s, i - 1i64))) && ((raw stands(@s, i, "https://")) || (raw stands(@s, i, "http://")))) {
+            int64:to = raw end_of_address(@s, i);
+            if (to > i + (is (s.c[i + 4i64] == 115u32) : 8i64 : 7i64)) { drop put_span(t, w, @s, out, LinkKind.Address, i, to, to, 0i64, 0i64); free = to; i = to; continue; }
+        }
+        // "name", line 12
+        if (c == 34u32) {
+            int64:stop = i + 1i64;
+            while (stop < s.c.count) decreases (s.c.count - stop) { if (s.c[stop] == 34u32) { break; } stop = stop + 1i64; }
+            if ((stop > i + 1i64) && (raw stands(@s, stop, "\", line "))) {
+                Count:n = raw count_at(@s, stop + 8i64);
+                if (n.n > 0i64) { drop put_span(t, w, @s, out, LinkKind.Source, i + 1i64, n.to, stop, n.n, 0i64); free = n.to; i = n.to; continue; }
+            }
+        }
+        // name:12 and name:12:5
+        if (c == 58u32) {
+            Count:line = raw count_at(@s, i + 1i64);
+            if (line.n > 0i64) {
+                int64:from = i;
+                while (from > free) decreases from { if (!(raw is_in_path(s.c[from - 1i64]))) { break; } from = from - 1i64; }
+                int64:to = line.to;
+                int64:col = 0i64;
+                if ((raw char_of(@s, to)) == 58u32) { Count:n = raw count_at(@s, to + 1i64); if (n.n > 0i64) { uint32:next = raw char_of(@s, n.to); if (!(raw is_word(next)) && (next != 47u32)) { col = n.n; to = n.to; } } }
+                uint32:next = raw char_of(@s, to);
+                if (!(raw is_word(next)) && (next != 47u32) && (raw is_path(@s, from, i))) { drop put_span(t, w, @s, out, LinkKind.Source, from, to, i, line.n, col); free = to; i = to; continue; }
+            }
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// --- What somebody points at
+// `marked`: the number of a link that the program has given, and then every cell with the same number belongs to it; otherwise it's from one place to another, and both are in it
+pub struct:Pointed = { LinkKind:kind; List<uint8>:text; int64:line; int64:col; int64:marked; Anchor:from; Anchor:to; };
+pub func:points_nowhere = Pointed() never fails { pass Pointed{ kind: LinkKind.None, text: raw list_init::<uint8>(0i64), line: 0i64, col: 0i64, marked: 0i64, from: NOWHERE, to: NOWHERE }; };
+pub func:link_at = Pointed(Terminal->:t, int64:x, int64:y) never fails {
+    Pointed:p = raw points_nowhere();
+    if ((x < 0i64) || (y < 0i64) || (x >= t.cols) || (y >= t.high)) { pass move(p); }
+    Anchor:row = raw seen_row(t, y);
+    Anchor:a = raw in_row(t, row, x);
+    WholeLine:w = raw no_line();
+    drop read_whole(t, a, @w);
+    int64:at = raw cell_of(@w, a);
+    if ((at < 0i64) || (at >= w.cells.count) || (a.cell != row.cell + x)) { pass move(p); }
+    int64:link = raw link_of(@t.extras, w.cells[at].extra);
+    if (link != 0i64) {
+        fixed uint8[]:b = raw address_of(@t.extras, link);
+        int64:i = 0i64;
+        while (i < b.len) decreases (b.len - i) { drop list_push(@p.text, b[i]); i = i + 1i64; }
+        p.kind = LinkKind.Address;
+        p.marked = link;
+        pass move(p);
+    }
+    Links:l = raw no_links();
+    drop find_links(t, @w, @l);
+    int64:i = 0i64;
+    while (i < l.all.count) decreases (l.all.count - i) {
+        LinkSpan:s = l.all[i];
+        if ((at >= s.from) && (at < s.to)) {
+            p.kind = s.kind;
+            p.line = s.line;
+            p.col = s.col;
+            p.from = raw place_of_cell(@w, s.from);
+            p.to = raw place_of_cell(@w, s.to - 1i64);
+            int64:k = s.text_from;
+            while (k < s.text_to) decreases (s.text_to - k) { drop list_push(@p.text, l.text[k]); k = k + 1i64; }
+            break;
+        }
+        i = i + 1i64;
+    }
+    pass move(p);
+};
+// The columns of a row that belong to it: one piece where nobody has marked it, and otherwise the first one from `x` on
+pub func:link_in_row = Columns(Terminal->:t, Pointed->:p, Anchor:row, fixed TermCell[]:cells, int64:x) never fails {
+    if (p.kind == LinkKind.None) { pass Columns{ from: 0i64, to: 0i64 }; }
+    if (p.marked == 0i64) { Columns:c = raw columns_between(t, row, p.from, p.to); pass is (c.to > x) : c : Columns{ from: 0i64, to: 0i64 }; }
+    int64:from = x;
+    while (from < cells.len) decreases (cells.len - from) { if ((raw link_of(@t.extras, cells[from].extra)) == p.marked) { break; } from = from + 1i64; }
+    int64:to = from;
+    while (to < cells.len) decreases (cells.len - to) { if ((raw link_of(@t.extras, cells[to].extra)) != p.marked) { break; } to = to + 1i64; }
+    pass is (to > from) : Columns{ from: from, to: to } : Columns{ from: 0i64, to: 0i64 };
+};
+// Somebody presses it: the program around the terminal hears of it, and does what it likes
+pub func:press_link = bool(Terminal->:t, Pointed->:p) never fails {
+    fixed uint8[]:b = p.text[0i64...p.text.count];
+    if (p.kind == LinkKind.Address) { if (!(raw is_good_link(t, b))) { pass false; } drop tell(t, TermEventKind.Link, b, 0i64, 0i64); pass true; }
+    if (p.kind == LinkKind.Source) { drop tell(t, TermEventKind.Source, b, p.line, p.col); pass true; }
+    pass false;
+};

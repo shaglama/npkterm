@@ -1,0 +1,110 @@
+# The words of npkterm in nl. What the toolkit has already isn't here
+msgid ""
+msgstr ""
+"Project-Id-Version: npkterm\n"
+"Language: nl\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "It has ended with the code"
+msgstr "Beëindigd met code"
+
+msgid "Terminals"
+msgstr "Terminals"
+
+msgid "the bell has rung"
+msgstr "de bel heeft geklonken"
+
+msgid "Close this terminal"
+msgstr "Deze terminal sluiten"
+
+msgid "New terminal"
+msgstr "Nieuwe terminal"
+
+msgid "Close this window?"
+msgstr "Dit venster sluiten?"
+
+msgid "Close this terminal?"
+msgstr "Deze terminal sluiten?"
+
+msgid "Something still runs in it, and will be ended."
+msgstr "Er draait nog iets in, en dat wordt beëindigd."
+
+msgid "Preferences"
+msgstr "Voorkeuren"
+
+msgid "Font"
+msgstr "Lettertype"
+
+msgid "Size"
+msgstr "Grootte"
+
+msgid "Height of a line"
+msgstr "Regelhoogte"
+
+msgid "Colours of the window"
+msgstr "Kleuren van het venster"
+
+msgid "Bold text is brighter"
+msgstr "Vette tekst is helderder"
+
+msgid "Copy what is selected at once"
+msgstr "Selectie meteen kopiëren"
+
+msgid "Ask before several lines are pasted"
+msgstr "Vragen voordat meerdere regels worden geplakt"
+
+msgid "Done"
+msgstr "Klaar"
+
+msgid "The preferences can't be written."
+msgstr "De voorkeuren kunnen niet worden opgeslagen."
+
+msgid "Terminal"
+msgstr "Terminal"
+
+msgid "New window"
+msgstr "Nieuw venster"
+
+msgid "The program npkterm-ptyexec isn't beside this one."
+msgstr "Het programma npkterm-ptyexec staat niet naast dit programma."
+
+msgid "The system gives no pseudoterminal."
+msgstr "Het systeem geeft geen pseudoterminal."
+
+msgid "Its arguments and variables are longer than the system allows."
+msgstr "De argumenten en variabelen zijn langer dan het systeem toestaat."
+
+msgid "It isn't there, or it can't be run."
+msgstr "Het bestaat niet of kan niet worden uitgevoerd."
+
+msgid "The program can't be started."
+msgstr "Het programma kan niet worden gestart."
+
+msgid "Searching"
+msgstr "Bezig met zoeken"
+
+msgid "Open link"
+msgstr "Link openen"
+
+msgid "Copy link address"
+msgstr "Adres van de link kopiëren"
+
+msgid "Go to this place"
+msgstr "Naar deze plaats gaan"
+
+msgid "Copy the last output"
+msgstr "Laatste uitvoer kopiëren"
+
+msgid "Forget what is out of sight"
+msgstr "Vergeten wat niet meer zichtbaar is"
+
+msgid "Paste several lines?"
+msgstr "Meerdere regels plakken?"
+
+msgid "The program may run each line as soon as it gets it. There is %d line:"
+msgid_plural "The program may run each line as soon as it gets it. There are %d lines:"
+msgstr[0] "Het programma kan elke regel uitvoeren zodra het die krijgt. Er is %d regel:"
+msgstr[1] "Het programma kan elke regel uitvoeren zodra het die krijgt. Er zijn %d regels:"

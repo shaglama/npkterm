@@ -1,0 +1,80 @@
+mod:npkterm_ptyexec;
+
+// The little program between a terminal and what runs in it. It is started with the terminal as its input and output, and it becomes the real program: with a session of its own and the terminal as what
+// Ctrl+C goes through, no signal that somebody around it has turned off, in the right folder, and without any file that isn't its own.
+//
+//     npkterm-ptyexec 1 FOLDER PROGRAM NAME [ARGUMENT...]
+//
+// FOLDER may be empty, PROGRAM is the path of a file, and NAME is what it is told that it is called. Any other form ends with 126, and a program that can't be started with 127.
+use "../../../nitpick/lib/nproc.npk".{ProcArgs, args_init, args_push_cstring, args_free};
+use "../../../npkgui/src/system/os_files.npk".{answer_of, path_bytes};
+
+fixed int64:SYS_WRITE = 1i64;
+fixed int64:SYS_SIGACTION = 13i64;
+fixed int64:SYS_SIGPROCMASK = 14i64;
+fixed int64:SYS_IOCTL = 16i64;
+fixed int64:SYS_EXECVE = 59i64;
+fixed int64:SYS_CHDIR = 80i64;
+fixed int64:SYS_SETSID = 112i64;
+fixed int64:SYS_CLOSE_RANGE = 436i64;
+fixed int64:TIOCSCTTY = 21518i64;
+
+func:add_shown = NIL(List<uint8>->:m, fixed uint8[]:b) never fails { int64:i = 0i64; while (i < b.len) decreases (b.len - i) { drop list_push(m, is ((b[i] < 32u8) || (b[i] == 127u8)) : 63u8 : b[i]); i = i + 1i64; } pass NIL; };
+// A line on the terminal itself, where somebody looks
+func:say_error = NIL(string:what, fixed uint8[]:about) never fails {
+    List<uint8>:m = raw list_init::<uint8>(64i64);
+    drop add_shown(@m, string_bytes("npkterm: "));
+    drop add_shown(@m, string_bytes(what));
+    drop add_shown(@m, about);
+    drop list_push(@m, 13u8);
+    drop list_push(@m, 10u8);
+    discard(raw answer_of(sys(SYS_WRITE, 2i64, m[0i64...m.count].ptr, m.count)));
+    pass NIL;
+};
+// Comes back only when there is no such program
+func:become = NIL(cstring[]:argv) {
+    discard(raw answer_of(sys(SYS_SETSID)));
+    discard(raw answer_of(sys(SYS_IOCTL, 0i64, TIOCSCTTY, 0i64)));
+    // Every signal does again what it does to a program that says nothing about it, and none of them waits
+    uint8[32]:usual = [];
+    int64:k = 0i64;
+    while (k < 32i64) decreases (32i64 - k) { usual[k] = 0u8; k = k + 1i64; }
+    k = 1i64;
+    while (k <= 64i64) decreases (65i64 - k) { discard(raw answer_of(sys(SYS_SIGACTION, k, usual[0i64...32i64].ptr, 0i64, 8i64))); k = k + 1i64; }
+    discard(raw answer_of(sys(SYS_SIGPROCMASK, 2i64, usual[0i64...32i64].ptr, 0i64, 8i64)));
+    string:folder = string_concat(string_from_bytes(argv[2].ptr, argv[2].len), "");
+    string:program = string_concat(string_from_bytes(argv[3].ptr, argv[3].len), "");
+    if (argv[2].len > 0i64) {
+        buffer:f = raw path_bytes(string_bytes(folder));
+        if ((raw answer_of(sys(SYS_CHDIR, f[0i64...f.len].ptr))) < 0i64) { drop say_error("there is no folder ", string_bytes(folder)); }
+    }
+    ProcArgs:words = raw args_init();
+    k = 4i64;
+    while (k < argv.len) decreases (argv.len - k) { relay args_push_cstring(@words, argv[k]); k = k + 1i64; }
+    ProcArgs:around = raw args_init();
+    cstring[]:all = environ();
+    k = 0i64;
+    while (k < all.len) decreases (all.len - k) { relay args_push_cstring(@around, all[k]); k = k + 1i64; }
+    buffer:p = raw path_bytes(string_bytes(program));
+    discard(raw answer_of(sys(SYS_CLOSE_RANGE, 3i64, 4294967295i64, 0i64)));
+    discard(raw answer_of(sys(SYS_EXECVE, p[0i64...p.len].ptr, words.ptrs, around.ptrs)));
+    drop say_error("can't start ", string_bytes(program));
+    drop args_free(@words);
+    drop args_free(@around);
+    pass NIL;
+};
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 5i64) { exit 126i32; }
+    if ((argv[1].len != 1i64) || (argv[3].len == 0i64)) { exit 126i32; }
+    if (argv[1].ptr[0i64] != 49u8) { exit 126i32; }
+    Result<NIL>:r = become(argv);
+    if (r.is_error) { exit 127i32; }
+    exit 127i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds, IntOverflow, CastRange, DivByZero, DivOverflow, ShiftRange, LimitViolated, DecreasesViolated, HeapOom, HeapBadRequest, StackExhausted, MachineFault, Unreachable, WildLeak, DeadlineExceeded) { exit 90i32; },
+        (nproc.EProcArgs, nproc.EProcSpawn, nproc.EProcDeadline, nproc.EProcWait) { exit 91i32; },
+        (*) { exit 99i32; }
+    }
+};

@@ -1,0 +1,98 @@
+mod:term_wishes;
+
+// What somebody has chosen for all their terminals, and the file that keeps it: lines of a name, = and a value. What isn't understood in it stays as it is usual.
+use "../../../npkgui/src/system/os_files.npk".{WholeFile, add_all, make_folder, own_value, read_whole, same_text, write_whole};
+use "../widget/terminal_view.npk".{TermSettings, usual_settings};
+
+pub struct:TermWishes = { TermSettings:look; int64:lines; };        // `lines`: that are kept of what is out of sight
+pub func:usual_wishes = TermWishes() never fails { pass TermWishes{ look: raw usual_settings(), lines: 100000i64 }; };
+pub func:copy_look = TermSettings(TermSettings->:l) never fails {
+    string:f = string_concat(l.families, "");
+    pass TermSettings{ families: move(f), size: l.size, leading: l.leading, margin: l.margin, own_colors: l.own_colors, bold_is_bright: l.bold_is_bright, copies: l.copies, asks: l.asks };
+};
+// Where the file is: NPKTERM_SETTINGS says so, or else it is in the folder for settings. "" where there is none
+pub func:wishes_path = string() never fails {
+    string:own = raw own_value("NPKTERM_SETTINGS");
+    if (string_bytes(own).len > 0i64) { pass move(own); }
+    string:folder = raw own_value("XDG_CONFIG_HOME");
+    if (string_bytes(folder).len > 0i64) { if (string_bytes(folder)[0i64] == 47u8) { pass `&{folder}/npkterm/npkterm.conf`; } }
+    string:home = raw own_value("HOME");
+    if (string_bytes(home).len == 0i64) { pass ""; }
+    pass `&{home}/.config/npkterm/npkterm.conf`;
+};
+
+struct:Piece = { int64:from; int64:to; };
+func:is_blank = bool(uint8:c) pure never fails { pass (c == 32u8) || (c == 9u8) || (c == 13u8); };
+func:trimmed = Piece(fixed uint8[]:b, int64:from, int64:to) never fails {
+    int64:a = from;
+    int64:z = to;
+    while (a < z) decreases (z - a) { if (!(raw is_blank(b[a]))) { break; } a = a + 1i64; }
+    while (z > a) decreases (z - a) { if (!(raw is_blank(b[z - 1i64]))) { break; } z = z - 1i64; }
+    pass Piece{ from: a, to: z };
+};
+// Between `least` and `most`, or -1 where there's no number
+func:number_in = int64(fixed uint8[]:b, int64:least, int64:most) never fails {
+    if ((b.len == 0i64) || (b.len > 9i64)) { pass -1i64; }
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { if ((b[i] < 48u8) || (b[i] > 57u8)) { pass -1i64; } v = (v * 10i64) + ((b[i] => int64) - 48i64); i = i + 1i64; }
+    pass (is (v < least) : least : (is (v > most) : most : v));
+};
+func:yes_in = bool(fixed uint8[]:b, bool:as_it_was) never fails {
+    if (raw same_text(b, string_bytes("yes"))) { pass true; }
+    if (raw same_text(b, string_bytes("no"))) { pass false; }
+    pass as_it_was;
+};
+func:take_line = NIL(TermWishes->:w, fixed uint8[]:name, fixed uint8[]:value) never fails {
+    if (raw same_text(name, string_bytes("font"))) { if ((value.len > 0i64) && (value.len <= 1024i64)) { string:f = string_concat(string_from_bytes(value.ptr, value.len), ""); w.look.families = move(f); } }
+    else if (raw same_text(name, string_bytes("size"))) { int64:n = raw number_in(value, 6i64, 72i64); if (n > 0i64) { w.look.size = n; } }
+    else if (raw same_text(name, string_bytes("line-height"))) { int64:n = raw number_in(value, 80i64, 200i64); if (n > 0i64) { w.look.leading = 10i64 * n; } }
+    else if (raw same_text(name, string_bytes("margin"))) { int64:n = raw number_in(value, 0i64, 64i64); if (n >= 0i64) { w.look.margin = n; } }
+    else if (raw same_text(name, string_bytes("lines"))) { int64:n = raw number_in(value, 0i64, 10000000i64); if (n >= 0i64) { w.lines = n; } }
+    else if (raw same_text(name, string_bytes("colors-of-window"))) { w.look.own_colors = raw yes_in(value, w.look.own_colors); }
+    else if (raw same_text(name, string_bytes("bold-is-bright"))) { w.look.bold_is_bright = raw yes_in(value, w.look.bold_is_bright); }
+    else if (raw same_text(name, string_bytes("copy-what-is-selected"))) { w.look.copies = raw yes_in(value, w.look.copies); }
+    else if (raw same_text(name, string_bytes("ask-before-paste"))) { w.look.asks = raw yes_in(value, w.look.asks); }
+    pass NIL;
+};
+pub func:read_wishes = NIL(TermWishes->:w, fixed uint8[]:b) never fails {
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        int64:stop = at;
+        while (stop < b.len) decreases (b.len - stop) { if (b[stop] == 10u8) { break; } stop = stop +% 1i64; }
+        int64:mark = at;
+        while (mark < stop) decreases (stop - mark) { if (b[mark] == 61u8) { break; } mark = mark +% 1i64; }
+        if ((b[at] != 35u8) && (mark < stop)) {
+            Piece:n = raw trimmed(b, at, mark);
+            Piece:v = raw trimmed(b, mark + 1i64, stop);
+            drop take_line(w, b[n.from...n.to], b[v.from...v.to]);
+        }
+        at = stop + 1i64;
+    }
+    pass NIL;
+};
+func:yes_or_no = string(bool:v) never fails { pass (is (v) : "yes" : "no"); };
+pub func:wishes_text = string(TermWishes->:w) never fails {
+    string:n = "\n";
+    string:a = `# What npkterm's terminals look like, and how they behave. The program writes this file when somebody changes something in its preferences&{n}font = &{w.look.families}&{n}size = &{w.look.size}&{n}# In percent of what the font says&{n}line-height = &{w.look.leading / 10i64}&{n}margin = &{w.look.margin}&{n}`;
+    string:b = `# That are kept when they have left the window&{n}lines = &{w.lines}&{n}colors-of-window = &{raw yes_or_no(w.look.own_colors)}&{n}bold-is-bright = &{raw yes_or_no(w.look.bold_is_bright)}&{n}copy-what-is-selected = &{raw yes_or_no(w.look.copies)}&{n}ask-before-paste = &{raw yes_or_no(w.look.asks)}&{n}`;
+    pass string_concat(a, b);
+};
+pub func:load_wishes = TermWishes() never fails {
+    TermWishes:w = raw usual_wishes();
+    string:p = raw wishes_path();
+    if (string_bytes(p).len == 0i64) { pass move(w); }
+    WholeFile:f = raw read_whole(string_bytes(p), 65536i64);
+    if (f.good) { drop read_wishes(@w, f.bytes[0i64...f.bytes.len]); }
+    pass move(w);
+};
+pub func:save_wishes = bool(TermWishes->:w) never fails {
+    string:p = raw wishes_path();
+    fixed uint8[]:path = string_bytes(p);
+    int64:cut = path.len;
+    while (cut > 0i64) decreases cut { cut = cut - 1i64; if (path[cut] == 47u8) { break; } }
+    if (cut == 0i64) { pass false; }
+    drop make_folder(path[0i64...cut]);
+    string:t = raw wishes_text(w);
+    pass (raw write_whole(path, string_bytes(t), true));
+};

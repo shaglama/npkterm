@@ -1,0 +1,128 @@
+mod:shell_pane;
+
+// A shell, or any other program, in a pane of a window. It is started when the pane knows how large it is, and from then on what one writes goes to it and what it says comes back.
+use "../../../npkgui/src/fonts/fonts.npk".{fonts_epoch, more_fonts};
+use "../../../npkgui/src/host/host_types.npk".{WaitFile};
+use "../../../npkgui/src/text/paragraph.npk".{TextEngine};
+use "../../../npkgui/src/ui/ui.npk".{Ui, engine_of, wake_for, wake_by, word};
+use "../contracts/term_types.npk".*;
+use "../pty/pty_session.npk".*;
+use "../term/cold_lines.npk".{pack_page};
+use "../term/term_state.npk".{Terminal, new_terminal, event_text};
+use "../term/terminal.npk".{feed_terminal};
+use "./terminal_pane.npk".*;
+use "./terminal_view.npk".{TermSettings, TermUsed, events_are_done, fit_window, forget_view};
+
+// How large a cell was, and which fonts there were; and whether the window had as many as it should. `until`: it has just got another size, and the desktop has as long to agree
+#[derive(Copy)]
+struct:CellSeen = { int64:width; int64:height; int64:size; int64:scale_120; int64:epoch; bool:right; int64:until; };
+pub struct:ShellPane = {
+    TermPane:pane; Terminal:term; PtySession:pty;
+    PtySpawnSpec:what; bool:started; bool:failed;            // what runs in it; `failed`: it couldn't even be started, and the pane says why
+    bool:fits; int64:start_by;                  // whether the window should be made as large as `what.cols` and `what.high` need, before the program starts; and until when that is waited for
+    CellSeen:cells;                             // what it was made so large for
+    bool:again;                                 // it begins anew as soon as what ran in it has ended
+    int64:began;                                // when, by the clock of mono_now
+    List<uint8>:out;
+    int64:refused;                              // bytes that nobody has read, so that they were thrown away
+};
+pub func:new_shell_pane = ShellPane(move PtySpawnSpec:what, move TermSettings:wants, TermLimits:limits) never fails {
+    pass ShellPane{ pane: raw new_term_pane(move(wants)), term: raw new_terminal(what.cols, what.high, limits), pty: raw no_pty(), what: move(what), started: false, failed: false, fits: false, start_by: 0i64, cells: CellSeen{ width: 0i64, height: 0i64, size: 0i64, scale_120: 0i64, epoch: 0i64, right: false, until: 0i64 }, again: false, began: 0i64, out: raw list_init::<uint8>(256i64), refused: 0i64 };
+};
+func:start_it = NIL(Ui->:ui, ShellPane->:s) never fails {
+    s.started = true;
+    s.began = mono_now();
+    s.what.cols = s.term.cols; s.what.high = s.term.high; s.what.cell_width = s.term.cell_width; s.what.cell_height = s.term.cell_height;
+    Result<PtySession>:r = pty_spawn(@s.what);
+    if (!r.is_error) { s.pty = move(r.value); pass NIL; }
+    s.failed = true;
+    string:why = is (r.err == ETrmNoTrampoline) : raw word(ui, "The program npkterm-ptyexec isn't beside this one.") : (is (r.err == ETrmTty) : raw word(ui, "The system gives no pseudoterminal.") : (is (r.err == ETrmTooLong) : raw word(ui, "Its arguments and variables are longer than the system allows.") : raw word(ui, "It isn't there, or it can't be run.")));
+    string:line = `&{raw word(ui, "The program can't be started.")} &{why}`;
+    drop feed_terminal(@s.term, string_bytes(line));
+    pass NIL;
+};
+fixed int64:FITS_WITHIN = 200000000i64;
+// Whether it's time to start: with `fits` the window gets the size first that the program is to find, and somebody who decides about sizes has a moment for it.
+// Who starts a program of the toolkit for the first time ever has no list of the system's fonts yet, and letters may get another size in a moment, too
+func:may_start = bool(Ui->:ui, ShellPane->:s) never fails {
+    if (!s.fits) { pass true; }
+    TextEngine->:e = raw engine_of(ui);
+    bool:fonts_to_come = (raw more_fonts(@e.fonts)) && ((raw fonts_epoch(@e.fonts)) == 0i64);
+    bool:right = (s.term.cols == s.what.cols) && (s.term.high == s.what.high);
+    if (right && !fonts_to_come) { pass true; }
+    if (s.start_by == 0i64) { s.start_by = ui.now + FITS_WITHIN; if (!right) { drop fit_window(ui, @s.pane.view, s.what.cols, s.what.high); } }
+    if (ui.now >= s.start_by) { pass true; }
+    drop wake_by(ui, is (fonts_to_come) : raw sooner(s.start_by, ui.now + 10000000i64) : s.start_by);
+    pass false;
+};
+func:sooner = int64(int64:a, int64:b) pure never fails { pass is (a < b) : a : b; };
+// When fonts have come or gone and letters are of another size, the window keeps its columns and rows, if it has those that it was made for. Whether the program inside doesn't have to hear yet how many there are
+func:keep_fit = bool(Ui->:ui, ShellPane->:s) never fails {
+    if (!s.fits || !s.pane.view.sized) { pass false; }
+    CellSeen:was = s.cells;
+    bool:right = (s.term.cols == s.what.cols) && (s.term.high == s.what.high);
+    bool:same = (was.width == s.pane.view.font.width) && (was.height == s.pane.view.font.height);
+    s.cells = CellSeen{ width: s.pane.view.font.width, height: s.pane.view.font.height, size: s.pane.view.font.size, scale_120: s.pane.view.font.scale_120, epoch: s.pane.view.font.epoch, right: right, until: was.until };
+    if (!same && was.right && (was.size == s.cells.size) && (was.scale_120 == s.cells.scale_120) && (was.epoch != s.cells.epoch)) {
+        s.cells.right = true;
+        s.cells.until = ui.now + FITS_WITHIN;
+        drop fit_window(ui, @s.pane.view, s.what.cols, s.what.high);
+    }
+    if (ui.now >= s.cells.until) { pass false; }
+    if (right) { s.cells.until = 0i64; pass false; }
+    s.cells.right = true;                       // it will be, as far as anybody knows
+    drop wake_by(ui, s.cells.until);
+    pass true;
+};
+// An empty terminal, in which nothing has run yet
+func:renew = NIL(ShellPane->:s) never fails {
+    drop feed_terminal(@s.term, string_bytes("\x18\x1bc\x1b[3J"));
+    drop events_are_done(@s.pane.view, @s.term);
+    s.pty = raw no_pty();
+    s.started = false; s.failed = false; s.fits = false; s.again = false; s.refused = 0i64;
+    pass NIL;
+};
+// The pane in a window. Called once in each view
+pub func:shell_pane = TermUsed(Ui->:ui, string:name, ShellPane->:s) never fails {
+    if (s.again && (raw is_over_now(s))) { drop renew(s); }
+    TermUsed:u = raw terminal_pane(ui, name, @s.pane, @s.term, @s.out);
+    if (s.again) { drop shell_wakes(ui, s); if (s.out.count > 65536i64) { drop list_clear(@s.out); } pass u; }
+    bool:waits = raw keep_fit(ui, s);
+    if (!s.started && s.pane.view.sized) { if (raw may_start(ui, s)) { drop start_it(ui, s); ui.again = true; } }
+    // What somebody writes before it has started waits for it
+    if (!s.started && (s.out.count <= 65536i64)) { pass u; }
+    if (!s.started || s.failed) { drop list_clear(@s.out); pass u; }
+    // Once in each frame at most, however fast somebody pulls at the window
+    if (!waits) { drop pty_resize(@s.pty, s.term.cols, s.term.high, s.term.cell_width, s.term.cell_height); }
+    if (s.out.count > 0i64) { if (!(raw pty_write(@s.pty, s.out[0i64...s.out.count]))) { s.refused = s.refused + s.out.count; } drop list_clear(@s.out); }
+    if (s.term.answers.count > 0i64) { discard(raw pty_write_reply(@s.pty, s.term.answers[0i64...s.term.answers.count])); drop list_clear(@s.term.answers); }
+    if (raw has_rest(@s.pty)) { drop wake_for(ui, u.key, ui.now, false); }
+    // Lines that wait to be packed are, as soon as it's quiet
+    else if (s.term.cold.waiting > 0i64) { drop wake_for(ui, u.key, ui.now + 100000000i64, false); }
+    pass u;
+};
+// A turn of work, until `until`. Whether something has come that should be seen
+pub func:tend_shell = bool(ShellPane->:s, int64:until) never fails {
+    if (!s.started || s.failed) { pass false; }
+    drop pty_push(@s.pty);
+    int64:n = raw pty_drain(@s.pty, @s.term, until, 67108864i64);
+    bool:told = s.pty.told;
+    drop pty_tend(@s.pty, @s.term, mono_now());
+    if (n == 0i64) { while (mono_now() < until) unbounded { if (!(raw pack_page(@s.term.cold))) { break; } } }
+    pass (n > 0i64) || (s.pty.told != told) || (s.term.cold.waiting > 0i64) || (s.again && s.pty.ended);
+};
+pub func:shell_files = NIL(ShellPane->:s, List<WaitFile>->:out) never fails { if (s.started && !s.failed) { drop pty_files(@s.pty, out); } pass NIL; };
+// Whether nothing runs in it any more
+pub func:is_over_now = bool(ShellPane->:s) never fails { pass s.started && (s.failed || s.pty.ended); };
+// Nobody wants to see it any more: who still runs in it hears of that, and has half a second. Until is_over_now it has to be tended, and called again by the time that `wakes` says
+pub func:leave_shell = NIL(Ui->:ui, ShellPane->:s) never fails {
+    drop forget_view(ui, @s.pane.view);
+    s.started = true;
+    if (!s.failed) { drop pty_leave(@s.pty, mono_now()); }
+    pass NIL;
+};
+// The same program once more, in an empty terminal. What still runs there hears that it should end, and has half a second
+pub func:start_again = NIL(Ui->:ui, ShellPane->:s) never fails { drop leave_shell(ui, s); s.again = true; ui.again = true; pass NIL; };
+// For the end of a program: what runs in it is ended, and this waits for that, half a second at most
+pub func:end_shell = NIL(ShellPane->:s) never fails { if (s.started && !s.failed) { drop pty_close(@s.pty); } pass NIL; };
+pub func:shell_wakes = NIL(Ui->:ui, ShellPane->:s) never fails { if (!s.pty.ended && (s.pty.kill_at != 0i64)) { drop wake_by(ui, s.pty.kill_at); } pass NIL; };

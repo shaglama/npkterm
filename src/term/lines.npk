@@ -1,0 +1,77 @@
+mod:lines;
+
+// A line of the text as somebody reads it, however many rows it's broken into, and wherever these are: words, what somebody looks for, and places in files are found in it.
+use "../contracts/term_types.npk".*;
+use "./cold_lines.npk".*;
+use "./page.npk".*;
+use "./term_state.npk".*;
+use "./view.npk".*;
+use "./words.npk".*;
+
+#[derive(Copy)]
+pub struct:WholePart = { int64:at; int64:cells; Anchor:from; };                 // so many cells from `at` on, and where the first one is
+pub struct:WholeLine = { List<TermCell>:cells; List<WholePart>:parts; };
+pub func:no_line = WholeLine() never fails { pass WholeLine{ cells: raw list_init::<TermCell>(0i64), parts: raw list_init::<WholePart>(1i64) }; };
+
+// The line that the place is in
+pub func:read_whole = NIL(Terminal->:t, Anchor:a, WholeLine->:w) never fails {
+    drop list_clear(@w.cells);
+    drop list_clear(@w.parts);
+    if (!(raw is_there(t, a))) { pass NIL; }
+    Page->:p = raw page_of(t);
+    int64:k = is (a.cold) : 0i64 : a.line - p.passed;
+    bool:cold = a.cold;
+    if (!cold) {
+        while (k > 0i64) decreases k { if ((p.rows[raw place_in_ring(p, k - 1i64)].flags & ROW_GOES_ON) == 0i64) { break; } k = k - 1i64; }
+        cold = (k == 0i64) && !t.alternate && t.cold.unfinished;
+    }
+    if (cold) {
+        int64:line = is (a.cold) : a.line : t.cold.first + t.cold.lines;
+        bool:open = raw is_open(t, line);
+        if (open) { drop fill_gap(@t.cold, t.main.cells[t.main.rows[raw place_in_ring(@t.main, 0i64)].slot]); }
+        discard(raw read_line(@t.cold, line, @t.words, @w.cells));
+        drop list_push(@w.parts, WholePart{ at: 0i64, cells: w.cells.count, from: Anchor{ cold: true, line: line, cell: 0i64 } });
+        if (!open) { pass NIL; }
+    }
+    bool:going = cold;
+    while (k < p.count) decreases (p.count - k) {
+        int64:n = raw share_of_row(p, k, going);
+        int64:row = raw place_in_ring(p, k);
+        drop list_push(@w.parts, WholePart{ at: w.cells.count, cells: n, from: Anchor{ cold: false, line: p.passed + k, cell: 0i64 } });
+        int64:slot = p.rows[row].slot;
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) { drop list_push(@w.cells, p.cells[slot + i]); i = i +% 1i64; }
+        if ((p.rows[row].flags & ROW_GOES_ON) == 0i64) { break; }
+        going = true;
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+// Which of its cells a place is. Where nothing is any more it's the end of the row
+pub func:cell_of = int64(WholeLine->:w, Anchor:a) never fails {
+    int64:i = 0i64;
+    while (i < w.parts.count) decreases (w.parts.count - i) {
+        WholePart:p = w.parts[i];
+        if ((p.from.cold == a.cold) && (p.from.line == a.line)) { pass p.at + (raw between(a.cell, 0i64, p.cells)); }
+        i = i + 1i64;
+    }
+    pass w.cells.count;
+};
+// And where the cell `n` is
+pub func:place_of_cell = Anchor(WholeLine->:w, int64:n) never fails {
+    int64:i = w.parts.count - 1i64;
+    while (i >= 0i64) decreases i {
+        WholePart:p = w.parts[i];
+        if ((n >= p.at) || (i == 0i64)) { pass Anchor{ cold: p.from.cold, line: p.from.line, cell: p.from.cell + (n - p.at) }; }
+        i = i - 1i64;
+    }
+    pass NOWHERE;
+};
+// The line behind the one that the place is in, or NOWHERE. Not any further in rows that go on than the last one
+pub func:line_behind = Anchor(Terminal->:t, Anchor:a) never fails {
+    if (a.cold && !(raw is_open(t, a.line))) { pass is (a.line + 1i64 < (raw line_after(t))) : Anchor{ cold: true, line: a.line + 1i64, cell: 0i64 } : Anchor{ cold: false, line: t.main.passed, cell: 0i64 }; }
+    Page->:p = raw page_of(t);
+    int64:k = is (a.cold) : 0i64 : a.line - p.passed;
+    while (k < p.count) decreases (p.count - k) { bool:goes_on = (p.rows[raw place_in_ring(p, k)].flags & ROW_GOES_ON) != 0i64; k = k + 1i64; if (!goes_on) { break; } }
+    pass is (k < p.count) : Anchor{ cold: false, line: p.passed + k, cell: 0i64 } : NOWHERE;
+};

@@ -1,0 +1,36 @@
+mod:box_player;
+
+// The shapes of characters that the terminal draws itself, for tests/trm20_boxes.py. A case is a character, the size of a cell and how thick a line is
+use "../src/widget/box_glyphs.npk".*;
+use "../../npkgui/src/system/os_files.npk".{WholeFile};
+use "./batch.npk".*;
+
+func:put_n = NIL(List<uint8>->:o, int64:v, int64:n) never fails { int64:i = 0i64; while (i < n) decreases (n - i) { drop list_push(o, ((v >> (8i64 * i)) & 255i64) =>! uint8); i = i + 1i64; } pass NIL; };
+func:main = int32(cstring[]:argv) {
+    WholeFile:f = raw load_cases(argv);
+    if (!f.good) { exit 2i32; }
+    Answers:out = raw no_answers();
+    fixed uint8[]:all = f.bytes[0i64...f.bytes.len];
+    CellShape:s = raw cell_shape();
+    int64:at = 0i64;
+    while (at < all.len) unbounded {
+        Case:c = raw case_at(all, at);
+        at = c.to;
+        uint32:what = c.n[0] =>! uint32;
+        drop shape_of_cell(what, c.n[1], c.n[2], c.n[3], @s);
+        List<uint8>:o = raw list_init::<uint8>(64i64);
+        int64:i = 0i64;
+        while (i < s.rects.count) decreases (s.rects.count - i) { CellRect:r = s.rects[i]; drop put_n(@o, r.x0, 4i64); drop put_n(@o, r.y0, 4i64); drop put_n(@o, r.x1, 4i64); drop put_n(@o, r.y1, 4i64); drop put_n(@o, r.part, 4i64); i = i + 1i64; }
+        i = 0i64;
+        while (i < s.outline.count) decreases (s.outline.count - i) { drop put_n(@o, s.outline[i] => int64, 4i64); i = i + 1i64; }
+        drop answer(@out, is (raw is_drawn_here(what)) : 1i64 : 0i64, s.rects.count, s.outline.count, 0i64, o[0i64...o.count]);
+    }
+    drop say_out(@out);
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds, IntOverflow, CastRange, DivByZero, DivOverflow, ShiftRange, LimitViolated, DecreasesViolated, HeapOom, HeapBadRequest, StackExhausted, MachineFault, Unreachable, WildLeak) { exit 90i32; },
+        (*) { exit 99i32; }
+    }
+};

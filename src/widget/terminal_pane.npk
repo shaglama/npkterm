@@ -1,0 +1,160 @@
+mod:terminal_pane;
+
+// A terminal with what somebody needs around it: a bar that searches in everything that was said, a menu, the address of a link before it is opened, and a question before several lines are pasted.
+use "../../../npkgui/src/ui/box_style.npk".*;
+use "../../../npkgui/src/ui/controls.npk".*;
+use "../../../npkgui/src/ui/events.npk".*;
+use "../../../npkgui/src/ui/menus.npk".*;
+use "../../../npkgui/src/ui/text_edit.npk".{text_input, FieldLook, field_look, FieldUsed, choose_in};
+use "../../../npkgui/src/ui/ui.npk".*;
+use "../../../npkgui/src/system/os_files.npk".{add_all};
+use "../../../npkgui/src/text/paragraph.npk".{TextOverflow, TextWrap};
+use "../../../npkrender-scene/src/contracts/geometry.npk".{BoxQ6};
+use "../term/chosen.npk".{choose_all, choose_last_output};
+use "../term/edit.npk".{forget_above};
+use "../term/links.npk".{LinkKind, Pointed, press_link};
+use "../term/search.npk".{begin_search, end_search, go_to_match, matches};
+use "../term/term_state.npk".{Terminal};
+use "./terminal_view.npk".*;
+
+pub struct:TermPane = {
+    TermView:view;
+    bool:finds; bool:fresh;                     // the bar is there; it has just come
+    List<uint8>:what;                           // what is searched for
+    bool:goes; int64:at;                        // the first one that is found is shown as soon as there is one; the number of the one that is shown, or -1
+};
+pub func:new_term_pane = TermPane(move TermSettings:wants) never fails {
+    pass TermPane{ view: raw new_term_view(move(wants)), finds: false, fresh: false, what: raw list_init::<uint8>(16i64), goes: false, at: -1i64 };
+};
+// Somebody wants to search, as with Ctrl+Shift+F
+pub func:open_search = NIL(TermPane->:p) never fails { p.finds = true; p.fresh = true; pass NIL; };
+
+func:go_on = NIL(Terminal->:t, TermPane->:p, bool:back) never fails { p.goes = false; p.at = raw go_to_match(t, @p.view.search, back); pass NIL; };
+// Above the terminal, so that it covers nothing. Enter goes on to what is older, as the newest is at the lower end, and Shift+Enter back again
+func:search_bar = NIL(Ui->:ui, TermPane->:p, Terminal->:t) never fails {
+    Look:l = raw look(raw row_style(8i64));
+    l.back = ui.theme.panel;
+    l.line = ui.theme.line;
+    l.flags = BLOCKS;
+    l.box.border = Sides{ left: 0i64, top: 0i64, right: 0i64, bottom: 64i64 };
+    l.box.padding = raw sides(8i64, 6i64);
+    l.box.shrink = 0i64;
+    l.role = Role.ToolBar;
+    discard(raw open_box(ui, l));
+    string:find = raw word(ui, "Find");
+    drop name_node(ui, raw open_node(ui), string_bytes(find));
+    FieldLook:k = raw field_look();
+    k.width = 240i64;
+    k.role = Role.SearchBox;
+    int64:all = is (p.view.search.some) : raw matches(t, @p.view.search) : 0i64;
+    k.wrong = (p.what.count > 0i64) && (all == 0i64) && !p.view.searches;
+    drop named(ui, "find what");
+    int64:field = raw coming_key(ui);
+    if (p.fresh) { p.fresh = false; drop give_focus(ui, field); drop choose_in(ui, field, 0i64, p.what.count); }
+    bool:newer = raw key_pressed(ui, field, KEY_ENTER, MOD_SHIFT);
+    bool:leaves = raw key_pressed(ui, field, KEY_ESCAPE, 0i64);
+    FieldUsed:u = raw text_input(ui, find, string_bytes(find), @p.what, k);
+    if (u.changed || ((p.what.count > 0i64) && !p.view.search.some)) { drop begin_search(t, @p.view.search, p.what[0i64...p.what.count]); p.goes = p.view.search.some; p.at = -1i64; ui.again = true; }
+    if (p.goes && (all > 0i64) && !u.changed) { t.chosen.some = false; drop go_on(t, p, true); ui.again = true; }
+    if (u.entered) { drop go_on(t, p, true); }
+    if (newer) { drop go_on(t, p, false); }
+    if (raw icon_button(ui, "arrow-up", raw word(ui, "Previous match"))) { drop go_on(t, p, true); }
+    if (raw icon_button(ui, "arrow-down", raw word(ui, "Next match"))) { drop go_on(t, p, false); }
+    if (p.what.count > 0i64) { string:s = is (all > 0i64) : raw counted(ui, "%d found", "%d found", all) : (is (p.view.searches) : raw word(ui, "Searching") : raw word(ui, "Not found")); drop hint(ui, s); }
+    drop spring(ui);
+    if ((raw icon_button(ui, "close", raw word(ui, "Close"))) || leaves) { p.finds = false; drop end_search(@p.view.search); drop give_focus(ui, p.view.key); ui.again = true; }
+    drop close_box(ui);
+    pass NIL;
+};
+// What the right button or the menu key brings; where the program has the mouse, the right button with Shift. True while it is open: then the entries of who has put the pane into a window can follow, and close_menu
+pub func:open_pane_menu = bool(Ui->:ui, TermPane->:p, Terminal->:t) never fails {
+    if (!(raw context_menu(ui, p.view.key))) { pass false; }
+    if (p.view.for_menu.kind == LinkKind.Address) {
+        if (raw menu_item(ui, "external", raw word(ui, "Open link"), "")) { discard(raw press_link(t, @p.view.for_menu)); }
+        if (raw menu_item(ui, "copy", raw word(ui, "Copy link address"), "")) { drop wish(ui, WishKind.Copy, p.view.for_menu.text[0i64...p.view.for_menu.text.count], 0i64); }
+        drop menu_line(ui);
+    }
+    if (p.view.for_menu.kind == LinkKind.Source) {
+        if (raw menu_item(ui, "external", raw word(ui, "Go to this place"), "")) { discard(raw press_link(t, @p.view.for_menu)); }
+        drop menu_line(ui);
+    }
+    if (raw menu_item_if(ui, "copy", raw word(ui, "Copy"), "Ctrl+Shift+C", t.chosen.some)) { drop copy_it(ui, @p.view, t, false); }
+    if (raw menu_item(ui, "paste", raw word(ui, "Paste"), "Ctrl+Shift+V")) { drop wish(ui, WishKind.Paste, string_bytes(""), 0i64); }
+    drop menu_line(ui);
+    if (raw menu_item(ui, "", raw word(ui, "Select all"), "Ctrl+Shift+A")) { drop choose_all(t); }
+    if (raw menu_item_if(ui, "", raw word(ui, "Copy the last output"), "", !t.alternate)) { if (raw choose_last_output(t)) { drop copy_it(ui, @p.view, t, false); } }
+    if (raw menu_item(ui, "search", raw word(ui, "Find"), "Ctrl+Shift+F")) { drop open_search(p); }
+    if (raw menu_item_if(ui, "", raw word(ui, "Forget what is out of sight"), "", !t.alternate)) { drop forget_above(t); }
+    pass true;
+};
+// Where a link leads, all of it, before somebody presses it: what it says can be something else
+func:show_address = NIL(Ui->:ui, TermPane->:p) never fails {
+    if ((p.view.pointed.kind == LinkKind.None) || (p.view.pointed.text.count == 0i64)) { pass NIL; }
+    Placed:q = raw place_of(ui, p.view.key);
+    ui.given_key = 15485863i64;
+    Look:l = raw look(raw row_style(0i64));
+    l.flags = NO_HITS;
+    l.role = Role.ToolTip;
+    l.back = ui.theme.raised;
+    l.line = ui.theme.line;
+    l.radius = 5i64;
+    l.raise = 1i64;
+    l.box.border = raw all_sides(1i64);
+    l.box.padding = raw sides(8i64, 4i64);
+    l.box.most_w = raw px(640i64);
+    // At the other end when it would cover what is pointed at
+    bool:low = ui.pointer_y > q.y + q.height - 4096i64;
+    int64:y = is (low) : q.y : q.y + q.height;
+    discard(raw open_layer(ui, l, raw at_place(BoxQ6{ x0: q.x, y0: y, x1: q.x, y1: y }, is (low) : Side.Below : Side.Above)));
+    TextLook:x = raw text_look(ui);
+    x.size = ui.theme.small_size;
+    x.wrap = TextWrap.Anywhere;
+    discard(raw put_text(ui, p.view.pointed.text[0i64...p.view.pointed.text.count], x));
+    drop close_box(ui);
+    pass NIL;
+};
+func:lines_of = int64(fixed uint8[]:b) never fails {
+    int64:n = 1i64;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { if ((b[i] == 10u8) || ((b[i] == 13u8) && ((i + 1i64 >= b.len) || (b[(is (i + 1i64 < b.len) : i + 1i64 : i)] != 10u8)))) { if (i + 1i64 < b.len) { n = n + 1i64; } } i = i +% 1i64; }
+    pass n;
+};
+// A shell runs a line as soon as there is its end, and who copies from a page doesn't always see what they get
+func:ask_paste = NIL(Ui->:ui, TermPane->:p, Terminal->:t, List<uint8>->:out) never fails {
+    bool:shown = p.view.asked.count > 0i64;
+    if (!(raw open_dialog(ui, raw word(ui, "Paste several lines?"), 520i64, @shown))) { pass NIL; }
+    int64:n = raw lines_of(p.view.asked[0i64...p.view.asked.count]);
+    drop label(ui, raw counted(ui, "The program may run each line as soon as it gets it. There is %d line:", "The program may run each line as soon as it gets it. There are %d lines:", n));
+    Look:l = raw look(raw column_style(0i64));
+    l.flags = CUTS;
+    l.back = ui.theme.sunken;
+    l.radius = 6i64;
+    l.box.padding = raw all_sides(10i64);
+    l.box.most_h = raw px(240i64);
+    discard(raw open_box(ui, l));
+    TextLook:x = raw text_look(ui);
+    x.mono = true;
+    x.wrap = TextWrap.Anywhere;
+    x.most_lines = 12i64;
+    int64:most = is (p.view.asked.count > 4096i64) : 4096i64 : p.view.asked.count;
+    discard(raw put_text(ui, p.view.asked[0i64...most], x));
+    drop close_box(ui);
+    drop dialog_buttons(ui);
+        if (raw button(ui, raw word(ui, "Cancel"))) { shown = false; }
+        if (raw main_button(ui, raw word(ui, "Paste"))) { drop answer_paste(@p.view, t, true, out); shown = false; }
+    drop close_box(ui);
+    drop close_dialog(ui);
+    if (!shown) { drop answer_paste(@p.view, t, false, out); ui.again = true; }
+    pass NIL;
+};
+// The terminal with all of this but its menu, for which one calls open_pane_menu behind it. What goes to the program is put into `out`
+pub func:terminal_pane = TermUsed(Ui->:ui, string:name, TermPane->:p, Terminal->:t, List<uint8>->:out) never fails {
+    if (raw shortcut(ui, "Ctrl+Shift+F")) { drop open_search(p); }
+    drop fill_column(ui, 0i64);
+    if (p.finds) { drop search_bar(ui, p, t); }
+    TermUsed:u = raw terminal_view(ui, name, @p.view, t, out);
+    drop close_box(ui);
+    drop show_address(ui, p);
+    drop ask_paste(ui, p, t, out);
+    pass u;
+};

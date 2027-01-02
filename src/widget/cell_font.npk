@@ -1,0 +1,180 @@
+mod:cell_font;
+
+// The letters of a grid. A cell is as wide as a 0 of the font and as high as its lines, both in whole pixels of the screen; what other fonts give is put into cells, and made smaller where it has no room there. A character by itself is looked up in the
+// font's own table, and only those that are made of several go through the shaper.
+use "../../../npkgui/src/fonts/font_lists.npk".{HanKind};
+use "../../../npkgui/src/fonts/fonts.npk".{FontWish, fonts_epoch, font_families, font_chain, first_font, font_for, instance_has, wants_colour};
+use "../../../npkgui/src/system/hash_index.npk".{mixed, HASH_START};
+use "../../../npkgui/src/text/paragraph.npk".{TextEngine, TextItem, ItemKind, shape_part, text_style, length_of, to_q6};
+use "../../../npkgui/src/text/run_cache.npk".{TextGlyph};
+use "../../../npkgui/src/text/text_styles.npk".{SpanStyle, plain_style};
+use "../../../npkgui/src/text/utf8.npk".{Char, char_at, put_char};
+use "../../../npkrender-scene/src/scene/scene_builder.npk".{RunGlyph};
+use "../../../npktext-shape/src/session/shape_session.npk".{ShapeSession};
+use "../../../npktext-shape/src/sfnt/metrics_cmap.npk".{nominal_glyph};
+use "../../../npktext-shape/src/sfnt/outlines_glyf.npk".{glyph_h_advance};
+use "../../../npktext-shape/src/ucd/ucd_lookup.npk".{lookup_script};
+
+// Which of the four faces: a number from 0 to 3
+pub fixed int64:FACE_BOLD = 1i64;
+pub fixed int64:FACE_ITALIC = 2i64;
+fixed int64:PLACES = 4096i64;
+fixed uint32:COMMON = 1517910393u32;            // Zyyy
+fixed uint32:INHERITED = 1516858984u32;         // Zinh
+// A glyph, or -1 as the font when no font has the character, and -2 when one has it only put together from others. `x`: how far it is from the left edge of its cells, and `size`, both in 64ths of a logical pixel
+#[derive(Copy)]
+pub struct:CellGlyph = { int64:font; uint32:glyph; int64:x; int64:size; };
+pub struct:CellFont = {
+    List<uint8>:families; int64:size; int64:leading;            // what is wished for: names as CSS has them, 64ths of a logical pixel, and how high a line is in thousandths of what the font wants
+    int64:scale_120; int64:epoch;
+    int64:stamp;                                // another number whenever any of this is different
+    int64[4]:chains; int64[4]:firsts; int64[4]:styles;
+    // In pixels of the screen. `base`, `under` and `strike` are from the upper edge of the cell
+    int64:width; int64:height; int64:base; int64:thick; int64:under; int64:strike;
+    List<int64>:known_for; List<CellGlyph>:known;
+    int64:shaped;                               // for tests: how many clusters went through the shaper
+};
+pub func:no_cell_font = CellFont() never fails {
+    List<int64>:places = raw list_init::<int64>(PLACES);
+    List<CellGlyph>:known = raw list_init::<CellGlyph>(PLACES);
+    int64:i = 0i64;
+    while (i < PLACES) decreases (PLACES - i) { drop list_push(@places, -1i64); drop list_push(@known, CellGlyph{ font: -1i64, glyph: 0u32, x: 0i64, size: 0i64 }); i = i + 1i64; }
+    pass CellFont{ families: raw list_init::<uint8>(16i64), size: 0i64, leading: 1000i64, scale_120: 0i64, epoch: -1i64, stamp: 0i64, chains: [-1i64, -1i64, -1i64, -1i64], firsts: [-1i64, -1i64, -1i64, -1i64], styles: [0i64, 0i64, 0i64, 0i64],
+                   width: 1i64, height: 1i64, base: 1i64, thick: 1i64, under: 0i64, strike: 0i64, known_for: move(places), known: move(known), shaped: 0i64 };
+};
+func:lower = int64(int64:a, int64:b) pure never fails { pass (is (a < b) : a : b); };
+func:higher = int64(int64:a, int64:b) pure never fails { pass (is (a > b) : a : b); };
+// Units of a font in pixels of the screen, with 16 fractional bits
+func:on_screen = int64(CellFont->:f, int64:units, int64:em) never fails { pass (raw length_of(units, (f.size * f.scale_120) / 120i64, em)); };
+func:whole = int64(int64:v) pure never fails { pass (v + 32768i64) >> 16i64; };
+func:same_bytes = bool(List<uint8>->:a, fixed uint8[]:b) never fails {
+    if (a.count != b.len) { pass false; }
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { if ((<-a)[i] != b[i]) { pass false; } i = i + 1i64; }
+    pass true;
+};
+
+// --- Which font, and how large its cells are. Whether that is another size than before
+pub func:use_cell_font = bool(CellFont->:f, TextEngine->:e, ShapeSession->:s, int64:scale_120, string:families, int64:size, int64:leading) never fails {
+    int64:epoch = raw fonts_epoch(@e.fonts);
+    fixed uint8[]:names = string_bytes(families);
+    if ((f.scale_120 == scale_120) && (f.size == size) && (f.leading == leading) && (f.epoch == epoch) && (raw same_bytes(@f.families, names))) { pass false; }
+    int64:was_width = f.width;
+    int64:was_height = f.height;
+    f.scale_120 = scale_120;
+    f.size = size;
+    f.leading = leading;
+    drop list_clear(@f.families);
+    int64:i = 0i64;
+    while (i < names.len) decreases (names.len - i) { drop list_push(@f.families, names[i]); i = i + 1i64; }
+    f.stamp = f.stamp + 1i64;
+    i = 0i64;
+    while (i < PLACES) decreases (PLACES - i) { f.known_for[i] = -1i64; i = i + 1i64; }
+    int64:family = raw font_families(@e.fonts, families);
+    i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        int64:weight = is ((i & FACE_BOLD) != 0i64) : 700i64 : 400i64;
+        int64:slope = is ((i & FACE_ITALIC) != 0i64) : 1i64 : 0i64;
+        f.chains[i] = raw font_chain(@e.fonts, FontWish{ families: family, weight: weight, width: 1000i64, slope: slope, size: size });
+        f.firsts[i] = raw first_font(@e.fonts, s, f.chains[i]);
+        SpanStyle:y = raw plain_style(family, size, 4278190080u32);
+        y.weight = weight;
+        y.slope = slope;
+        f.styles[i] = raw text_style(e, y);
+        i = i + 1i64;
+    }
+    // Opening them may have found others
+    f.epoch = raw fonts_epoch(@e.fonts);
+    drop measure(f, e, s);
+    pass (f.width != was_width) || (f.height != was_height);
+};
+func:measure = NIL(CellFont->:f, TextEngine->:e, ShapeSession->:s) never fails {
+    int64:n = f.firsts[0i64];
+    f.width = raw higher((f.size * f.scale_120) / 12800i64, 1i64);
+    f.height = raw higher((f.size * f.scale_120) / 5760i64, 1i64);
+    f.base = (f.height * 4i64) / 5i64;
+    f.thick = 1i64;
+    f.under = raw lower(f.base + 1i64, f.height - 1i64);
+    f.strike = f.base / 2i64;
+    if (n < 0i64) { pass NIL; }
+    int64:em = e.fonts.instances[n].metrics.units_per_em => int64;
+    uint32:g = nominal_glyph(s, e.fonts.index.rows[e.fonts.instances[n].row].face, 48u32) ?| 0u32;
+    int64:wide = (glyph_h_advance(s, e.fonts.instances[n].font, g) ?| 0i32) => int64;
+    if (wide > 0i64) { f.width = raw higher(raw whole(raw on_screen(f, wide, em)), 1i64); }
+    int64:up = raw on_screen(f, e.fonts.instances[n].metrics.ascender => int64, em);
+    int64:down = raw on_screen(f, 0i64 - (e.fonts.instances[n].metrics.descender => int64), em);
+    int64:gap = raw on_screen(f, e.fonts.instances[n].metrics.line_gap => int64, em);
+    if (up + down <= 0i64) { pass NIL; }
+    int64:all = ((up + down + gap) * f.leading) / 1000i64;
+    f.height = raw higher(raw whole(all), 1i64);
+    // What is left over is above and below
+    f.base = raw lower(raw higher(raw whole(up + ((all - up - down) / 2i64)), 1i64), f.height);
+    f.thick = raw higher(raw whole(raw on_screen(f, e.fonts.instances[n].metrics.underline_size => int64, em)), 1i64);
+    if (f.thick > raw higher(f.height / 8i64, 1i64)) { f.thick = raw higher(f.height / 14i64, 1i64); }
+    int64:under = raw whole(raw on_screen(f, 0i64 - (e.fonts.instances[n].metrics.underline_offset => int64), em));
+    f.under = raw lower(f.base + raw higher(under, f.thick), raw higher(f.height - f.thick, 0i64));
+    int64:strike = raw whole(raw on_screen(f, e.fonts.instances[n].metrics.strikeout_offset => int64, em));
+    f.strike = raw higher(f.base - (is (strike > 0i64) : strike : f.base / 3i64), 0i64);
+    pass NIL;
+};
+
+// --- One character in one or two cells
+// Pixels of the screen, with 16 fractional bits, in 64ths of a logical one
+func:in_logical = int64(CellFont->:f, int64:v) never fails { pass ((v * 120i64) / f.scale_120) >> 10i64; };
+// A glyph that is `wide`, in the same pixels, where there's room for `cells`. What the font itself has for one cell begins where the cell does
+func:fitted = CellGlyph(CellFont->:f, int64:font, uint32:glyph, int64:wide, int64:cells, bool:own) never fails {
+    int64:room = (cells * f.width) << 16i64;
+    CellGlyph:g = CellGlyph{ font: font, glyph: glyph, x: 0i64, size: f.size };
+    // A little too much is nothing that one sees
+    if (wide > room + (room >> 5i64)) { g.size = raw higher((f.size * (room >> 8i64)) / (wide >> 8i64), 64i64); }
+    else if (!own) { g.x = raw in_logical(f, (room - wide) / 2i64); }
+    pass g;
+};
+func:script_for = uint32(uint32:c) never fails { uint32:v = raw lookup_script(c); pass is (v == INHERITED) : COMMON : v; };
+func:look_up = CellGlyph(CellFont->:f, TextEngine->:e, ShapeSession->:s, int64:face, uint32:c, int64:cells) never fails {
+    List<uint8>:t = raw list_init::<uint8>(4i64);
+    drop put_char(@t, c);
+    int64:n = f.firsts[face];
+    bool:own = false;
+    if ((n >= 0i64) && !(raw wants_colour(t[0i64...t.count]))) { own = raw instance_has(@e.fonts, s, n, c); }
+    if (!own) { n = raw font_for(@e.fonts, s, f.chains[face], t[0i64...t.count], raw script_for(c), e.fonts.han); }
+    if (n < 0i64) { pass CellGlyph{ font: -1i64, glyph: c, x: 0i64, size: f.size }; }
+    uint32:g = nominal_glyph(s, e.fonts.index.rows[e.fonts.instances[n].row].face, c) ?| 0u32;
+    if (g == 0u32) { pass CellGlyph{ font: -2i64, glyph: c, x: 0i64, size: f.size }; }
+    int64:wide = (glyph_h_advance(s, e.fonts.instances[n].font, g) ?| 0i32) => int64;
+    pass (raw fitted(f, n, g, raw on_screen(f, wide, e.fonts.instances[n].metrics.units_per_em => int64), cells, own && (cells == 1i64)));
+};
+pub func:glyph_in_cell = CellGlyph(CellFont->:f, TextEngine->:e, ShapeSession->:s, int64:face, uint32:c, int64:cells) never fails {
+    int64:key = ((c => int64) << 3i64) | ((face & 3i64) << 1i64) | (is (cells > 1i64) : 1i64 : 0i64);
+    int64:place = (key ^ (key >> 12i64)) & (PLACES - 1i64);
+    if (f.known_for[place] == key) { pass f.known[place]; }
+    CellGlyph:g = raw look_up(f, e, s, face & 3i64, c, is (cells > 1i64) : 2i64 : 1i64);
+    f.known_for[place] = key;
+    f.known[place] = g;
+    pass g;
+};
+// Several characters that are one for the eye, as UTF-8. Their glyphs are put behind what is in `out`, from the left edge of the cells and the baseline. The font and the size are in what comes back, and -1 as the font when nothing came of it
+pub func:shape_in_cell = CellGlyph(CellFont->:f, TextEngine->:e, ShapeSession->:s, int64:face, fixed uint8[]:text, int64:cells, List<RunGlyph>->:out) never fails {
+    Char:first = raw char_at(text, 0i64);
+    uint32:script = raw script_for(first.c);
+    CellGlyph:none = CellGlyph{ font: -1i64, glyph: first.c, x: 0i64, size: f.size };
+    int64:n = raw font_for(@e.fonts, s, f.chains[face & 3i64], text, script, e.fonts.han);
+    if (n < 0i64) { pass none; }
+    f.shaped = f.shaped + 1i64;
+    int64:em = e.fonts.instances[n].metrics.units_per_em => int64;
+    TextItem:i = TextItem{ kind: ItemKind.Text, from: 0i64, to: text.len, level: 0i64, script: script, style: f.styles[face & 3i64], font: n, units: em, size: f.size, first_glyph: 0i64, glyphs: 0i64, box: 0i64 };
+    if ((raw shape_part(e, s, text, @i, 0i64, text.len)) <= 0i64) { pass none; }
+    int64:wide = 0i64;
+    int64:k = 0i64;
+    while (k < e.fresh.count) decreases (e.fresh.count - k) { wide = wide + (e.fresh[k].advance => int64); k = k + 1i64; }
+    CellGlyph:g = raw fitted(f, n, e.fresh[0i64].glyph, raw on_screen(f, wide, em), cells, false);
+    int64:x = 0i64;
+    k = 0i64;
+    while (k < e.fresh.count) decreases (e.fresh.count - k) {
+        TextGlyph:q = e.fresh[k];
+        drop list_push(out, RunGlyph{ glyph: q.glyph, x: g.x + raw to_q6(raw length_of(x + (q.dx => int64), g.size, em)), y: 0i64 - raw to_q6(raw length_of(q.dy => int64, g.size, em)) });
+        x = x + (q.advance => int64);
+        k = k + 1i64;
+    }
+    pass g;
+};

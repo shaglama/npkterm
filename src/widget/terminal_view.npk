@@ -1,0 +1,743 @@
+mod:terminal_view;
+
+// A terminal in a window: a box like any other. It shows the rows that somebody sees, writes what they type and do with the mouse for the program, and has nothing to do with where the program is: what goes to it is put into a list.
+use "../../../npkgui/src/system/hash_index.npk".{mixed, HASH_START};
+use "../../../npkgui/src/system/os_files.npk".{add_all};
+use "../../../npkgui/src/text/paragraph.npk".{StyleSpan, ParagraphStyle, paragraph_style, set_text, text_style, TextEngine};
+use "../../../npkgui/src/text/text_styles.npk".{SpanStyle, plain_style, TextLineKind};
+use "../../../npkgui/src/fonts/fonts.npk".{font_families};
+use "../../../npkgui/src/ui/box_style.npk".*;
+use "../../../npkgui/src/ui/controls.npk".{draw_in, drawn_quad, fill_style};
+use "../../../npkgui/src/ui/events.npk".*;
+use "../../../npkgui/src/ui/motion.npk".{Motion, at_rest};
+use "../../../npkgui/src/ui/pictures.npk".{new_picture, forget_picture};
+use "../../../npkgui/src/ui/text_edit.npk".{lay_out_kept};
+use "../../../npkgui/src/ui/theme.npk".{Theme, ThemeKind, see_through, mix};
+use "../../../npkgui/src/ui/ui.npk".*;
+use "../../../npkgui/src/ui/ui_paint.npk".{on_screen_pixel, PICTURE_PIXELS};
+use "../../../npkimg/src/session/img_session.npk".{image_pixels, image_surface, ImageSurface};
+use "../../../npkrender-scene/src/contracts/geometry.npk".{BoxQ6};
+use "../../../npkrender-scene/src/contracts/scene.npk".{PictureId};
+use "../../../npkrender-scene/src/scene/scene_builder.npk".{RunGlyph};
+use "../contracts/term_types.npk".*;
+use "../parser/paste.npk".*;
+use "../protocols/keys.npk".*;
+use "../protocols/mouse.npk".*;
+use "../protocols/term_pictures.npk".{pixels_of, TermPlaced, TermPicture, picture_with, CELL};
+use "../term/chosen.npk".*;
+use "../term/graphics.npk".{seen_pictures, SeenPicture};
+use "../term/links.npk".*;
+use "../term/reflow.npk".{set_size};
+use "../term/schemes.npk".{use_scheme};
+use "../term/search.npk".*;
+use "../term/sequences.npk".{key_flags};
+use "../term/term_state.npk".*;
+use "../term/view.npk".*;
+use "./cell_font.npk".*;
+use "./row_fragments.npk".*;
+
+// What somebody wishes for
+pub struct:TermSettings = {
+    string:families; int64:size; int64:leading;                 // names as CSS has them, logical pixels, and thousandths of the height of a line
+    int64:margin;                               // logical pixels around the grid
+    bool:own_colors;                            // the colours are those of the window, dark or light
+    bool:bold_is_bright;
+    bool:copies;                                // what is chosen with the mouse is in the clipboard at once
+    bool:asks;                                  // before several lines are pasted where a shell would run them
+};
+pub func:usual_settings = TermSettings() never fails { pass TermSettings{ families: "monospace", size: 13i64, leading: 1000i64, margin: 6i64, own_colors: true, bold_is_bright: false, copies: false, asks: true }; };
+// A cursor as it was drawn last
+#[derive(Copy)]
+struct:CursorSeen = { bool:there; int64:row; int64:x; int64:cells; CursorShape:shape; bool:blinks; };
+// A picture of the program, and the one that the renderer has of it
+#[derive(Copy)]
+struct:ShownPicture = { int64:serial; PictureId:picture; };
+pub struct:TermView = {
+    TermSettings:wants; int64:larger;           // logical pixels more than wished for
+    int64:key; bool:sized;                      // it has had a place in a window
+    CellFont:font; RowFragments:rows;
+    List<ShownRow>:seen; List<int64>:slots;      // the rows of the last frame, and where their fragments are
+    CursorSeen:cursor; RowFragment:under;       // what the cursor stands on, in another ink
+    Motion:motion;                              // how the box moved at the end of the last view
+    int64:scroll; int64:most; int64:into;       // where the box was scrolled to, how far that goes, and how much of the first row is out of sight; in 64ths of a logical pixel
+    bool:had_keys;                              // whether the keys were for it in the last view
+    int64:by; int64:button; bool:dragged;       // what a button does that is held: 0 nothing, 1 cells, 2 words, 3 lines, 4 a block, 9 it's the program's
+    int64:wheel_x; int64:wheel_y;               // what is left of the wheel
+    bool:ctrl;                                  // is held
+    Pointed:pointed; int64:pointed_x; int64:pointed_y; int64:pointed_stamp;
+    Pointed:for_menu;                           // what the right button was pressed on
+    Search:search; bool:searches;               // it hasn't been everywhere yet
+    List<uint8>:asked;                          // what somebody wants to paste, and has to say so again
+    List<ShownPicture>:pictures; int64:pictures_stamp; List<SeenPicture>:placed;
+    int64:flash_until;
+    int64:heard;                                // so many of the terminal's events are done
+    int64:holds_since;                          // the program draws, and an older frame is shown; 0: no
+    int64:frames_held;                          // for tests
+    List<TermCell>:cells; List<uint8>:told;
+};
+pub func:new_term_view = TermView(move TermSettings:wants) never fails {
+    pass TermView{
+        wants: move(wants), larger: 0i64, key: 0i64, sized: false, font: raw no_cell_font(), rows: raw no_fragments(), seen: raw list_init::<ShownRow>(64i64), slots: raw list_init::<int64>(64i64),
+        cursor: CursorSeen{ there: false, row: 0i64, x: 0i64, cells: 1i64, shape: CursorShape.Block, blinks: false }, under: RowFragment{ at: NOWHERE, stamp: 0i64, made_for: 0i64, used: 0i64, backs: 0i64, drawn: raw list_init::<Drawn>(2i64), glyphs: raw list_init::<RunGlyph>(4i64), outlines: raw list_init::<int32>(0i64) },
+        motion: raw at_rest(0i64), scroll: 0i64, most: 0i64, into: 0i64, had_keys: false, by: 0i64, button: 0i64, dragged: false, wheel_x: 0i64, wheel_y: 0i64, ctrl: false, pointed: raw points_nowhere(), pointed_x: -1i64, pointed_y: -1i64, pointed_stamp: -1i64, for_menu: raw points_nowhere(), search: raw no_search(), searches: false,
+        asked: raw list_init::<uint8>(0i64), pictures: raw list_init::<ShownPicture>(0i64), pictures_stamp: 0i64, placed: raw list_init::<SeenPicture>(0i64), flash_until: 0i64, heard: 0i64, holds_since: 0i64, frames_held: 0i64,
+        cells: raw list_init::<TermCell>(256i64), told: raw list_init::<uint8>(1024i64)
+    };
+};
+// What has come of it in this view. `resized`: the program has to hear how many columns and rows there are
+#[derive(Copy)]
+pub struct:TermUsed = { int64:key; bool:focused; bool:resized; };
+
+func:lower = int64(int64:a, int64:b) pure never fails { pass (is (a < b) : a : b); };
+func:higher = int64(int64:a, int64:b) pure never fails { pass (is (a > b) : a : b); };
+func:whole_part = int64(int64:a, int64:b) pure never fails { pass is (a >= 0i64) : a / b : -((b - 1i64 - a) / b); };
+
+// --- Places
+// Where the grid is on the screen: in pixels from the corner of the box, and how large a cell is
+#[derive(Copy)]
+struct:GridPlace = { int64:left; int64:top; int64:into; int64:width; int64:height; int64:scale; int64:box_x; int64:box_y; };
+#[derive(Copy)]
+struct:CellPlace = { int64:x; int64:y; int64:half; int64:pixel_x; int64:pixel_y; };
+func:grid_place = GridPlace(Ui->:ui, TermView->:v, Placed:p) never fails {
+    int64:sc = ui.scale_120;
+    int64:bx = raw whole_part((p.x * sc) + 3840i64, 7680i64);
+    int64:by = raw whole_part((p.y * sc) + 3840i64, 7680i64);
+    int64:margin = (v.wants.margin * sc) / 120i64;
+    pass GridPlace{ left: margin, top: margin, into: ((v.into * sc) + 3840i64) / 7680i64, width: v.font.width, height: v.font.height, scale: sc, box_x: bx, box_y: by };
+};
+// The window gets the size with which there are so many columns and rows in the terminal, as far as the desktop leaves that to it. Called once the terminal has been in a window
+pub func:fit_window = NIL(Ui->:ui, TermView->:v, int64:cols, int64:high) never fails {
+    Placed:p = raw place_of(ui, v.key);
+    GridPlace:g = raw grid_place(ui, v, p);
+    int64:wide = (((cols * g.width) + (2i64 * g.left)) * 120i64) + (ui.scale_120 - 1i64);
+    int64:tall = (((high * g.height) + (2i64 * g.top)) * 120i64) + (ui.scale_120 - 1i64);
+    drop resize_window(ui, (ui.width >> 6i64) + ((wide / ui.scale_120) - (p.room_w >> 6i64)), (ui.height >> 6i64) + ((tall / ui.scale_120) - (p.room_h >> 6i64)));
+    pass NIL;
+};
+func:cell_under = CellPlace(Ui->:ui, GridPlace:g) never fails {
+    int64:x = raw whole_part(ui.pointer_x * g.scale, 7680i64) - g.box_x - g.left;
+    int64:y = raw whole_part(ui.pointer_y * g.scale, 7680i64) - g.box_y - g.top + g.into;
+    pass CellPlace{ x: raw whole_part(x, g.width), y: raw whole_part(y, g.height), half: raw whole_part(2i64 * x, g.width), pixel_x: x, pixel_y: y };
+};
+// From pixels of the grid to places in the box that scrolls
+func:across_at = int64(GridPlace:g, Placed:p, int64:pixels) never fails { pass raw on_screen_pixel(g.box_x + g.left + pixels, g.scale) - p.x; };
+func:down_at = int64(GridPlace:g, Placed:p, TermView->:v, int64:pixels) never fails { pass raw on_screen_pixel(g.box_y + g.top - g.into + pixels, g.scale) - p.y + v.scroll; };
+
+// --- The clipboard
+pub func:copy_it = NIL(Ui->:ui, TermView->:v, Terminal->:t, bool:chosen_only) never fails {
+    if (!t.chosen.some) { pass NIL; }
+    List<uint8>:text = raw list_init::<uint8>(256i64);
+    drop chosen_text(t, @text, MOST_PASTE);
+    if (text.count == 0i64) { pass NIL; }
+    drop wish(ui, is (chosen_only) : WishKind.CopyChosen : WishKind.Copy, text[0i64...text.count], 0i64);
+    pass NIL;
+};
+// Text from somewhere else goes to the program. Where a shell would run several lines at once, somebody has to say so first
+func:paste_it = NIL(TermView->:v, Terminal->:t, fixed uint8[]:text, List<uint8>->:out) never fails {
+    bool:marked = raw has_mode(t, MODE_PASTE);
+    if (v.wants.asks && !marked && (raw has_more_lines(text))) { drop list_clear(@v.asked); drop add_all(@v.asked, text); pass NIL; }
+    drop see_screen(t);
+    drop put_paste(out, text, marked);
+    pass NIL;
+};
+// Somebody has said what is to happen with it
+pub func:answer_paste = NIL(TermView->:v, Terminal->:t, bool:yes, List<uint8>->:out) never fails {
+    if (yes) { drop see_screen(t); drop put_paste(out, v.asked[0i64...v.asked.count], raw has_mode(t, MODE_PASTE)); }
+    drop list_clear(@v.asked);
+    pass NIL;
+};
+// Files that somebody has dropped, one in each line: their names, as a shell reads them
+func:paste_files = NIL(TermView->:v, Terminal->:t, fixed uint8[]:paths, List<uint8>->:out) never fails {
+    List<uint8>:s = raw list_init::<uint8>(paths.len + 8i64);
+    int64:i = 0i64;
+    while (i < paths.len) decreases (paths.len - i) {
+        int64:to = i;
+        while (to < paths.len) decreases (paths.len - to) { if (paths[to] == 10u8) { break; } to = to + 1i64; }
+        if (to > i) {
+            if (s.count > 0i64) { drop list_push(@s, 32u8); }
+            drop list_push(@s, 39u8);
+            while (i < to) decreases (to - i) { if (paths[i] == 39u8) { drop add_all(@s, string_bytes("'\\'")); } drop list_push(@s, paths[i]); i = i + 1i64; }
+            drop list_push(@s, 39u8);
+        }
+        i = to + 1i64;
+    }
+    if (s.count > 0i64) { drop see_screen(t); drop put_paste(out, s[0i64...s.count], raw has_mode(t, MODE_PASTE)); }
+    pass NIL;
+};
+
+// --- What the program has asked of the window
+func:hear_events = NIL(Ui->:ui, TermView->:v, Terminal->:t) never fails {
+    if (v.heard > t.events.count) { v.heard = 0i64; }
+    while (v.heard < t.events.count) decreases (t.events.count - v.heard) {
+        TermEvent:e = t.events[v.heard];
+        v.heard = v.heard + 1i64;
+        if (e.kind == TermEventKind.Copy) { drop wish(ui, is (e.a == 1i64) : WishKind.CopyChosen : WishKind.Copy, raw event_text(t, e), 0i64); }
+        if (e.kind == TermEventKind.Bell) { v.flash_until = ui.now + 120000000i64; }
+    }
+    pass NIL;
+};
+// The window has done what they ask for, or hasn't to: they're forgotten
+pub func:events_are_done = NIL(TermView->:v, Terminal->:t) never fails { drop forget_events(t); v.heard = 0i64; pass NIL; };
+
+// --- Keys
+func:is_modifier = bool(int64:k) pure never fails { pass ((k >= 65505i64) && (k <= 65518i64)) || (k == 65027i64) || (k == 65407i64); };
+// By rows, or so far that it is the beginning or the end
+func:scroll_rows = NIL(Ui->:ui, TermView->:v, int64:n) never fails {
+    int64:m = raw memo_of(ui, v.key);
+    drop scroll_to(ui, v.key, false, ui.memos[m].scroll_y.to + raw on_screen_pixel(n * v.font.height, ui.scale_120), 130000000i64);
+    drop wake_for(ui, v.key, ui.now, false);
+    pass NIL;
+};
+// Those that are for the terminal itself. Whether it was one
+func:own_key = bool(Ui->:ui, TermView->:v, Terminal->:t, UiEvent->:e) never fails {
+    int64:mods = e.mods & MOD_ALL;
+    int64:k = e.base_key;
+    if (mods == (MOD_CTRL | MOD_SHIFT)) {
+        if (k == 99i64) { drop copy_it(ui, v, t, false); pass true; }
+        if (k == 118i64) { drop wish(ui, WishKind.Paste, string_bytes(""), 0i64); pass true; }
+        if (k == 97i64) { drop choose_all(t); pass true; }
+        if (!t.alternate && ((e.key == KEY_UP) || (e.key == KEY_DOWN))) { discard(raw see_prompt(t, e.key == KEY_UP)); v.into = 0i64; pass true; }
+    }
+    if ((e.key == KEY_INSERT) && (mods == MOD_SHIFT)) { drop wish(ui, WishKind.PasteChosen, string_bytes(""), 0i64); pass true; }
+    if ((e.key == KEY_INSERT) && (mods == MOD_CTRL)) { drop copy_it(ui, v, t, false); pass true; }
+    if ((mods == MOD_SHIFT) && !t.alternate) {
+        if (e.key == KEY_PAGE_UP) { drop scroll_rows(ui, v, -raw higher(t.high - 1i64, 1i64)); pass true; }
+        if (e.key == KEY_PAGE_DOWN) { drop scroll_rows(ui, v, raw higher(t.high - 1i64, 1i64)); pass true; }
+        if (e.key == KEY_HOME) { drop scroll_rows(ui, v, -(raw all_rows(t))); pass true; }
+        if (e.key == KEY_END) { drop scroll_rows(ui, v, raw all_rows(t)); pass true; }
+    }
+    if ((mods & ~MOD_SHIFT) == MOD_CTRL) {
+        // The same keys as everywhere: + is on the key of = for some
+        if ((k == 61i64) || (k == 43i64) || (k == 65451i64)) { v.larger = raw lower(v.larger + 1i64, 72i64 - v.wants.size); pass true; }
+        if ((mods == MOD_CTRL) && ((k == 45i64) || (k == 65453i64))) { v.larger = raw higher(v.larger - 1i64, 6i64 - v.wants.size); pass true; }
+        if ((mods == MOD_CTRL) && ((k == 48i64) || (k == 65456i64))) { v.larger = 0i64; pass true; }
+    }
+    pass false;
+};
+func:take_keys = NIL(Ui->:ui, TermView->:v, Terminal->:t, List<uint8>->:out) never fails {
+    UiEvent:e = ui.event;
+    bool:changes = raw is_modifier(e.key);
+    if ((e.kind == UiEventKind.KeyDown) && !ui.key_there && !changes) { pass NIL; }
+    if ((e.kind == UiEventKind.KeyDown) && !changes && (ui.preedit.count > 0i64)) { pass NIL; }
+    // The menu key is for whoever has put the terminal into a window
+    if ((e.key == KEY_MENU) && ((e.mods & MOD_ALL) == 0i64)) { if (e.kind == UiEventKind.KeyDown) { v.for_menu = raw points_nowhere(); } pass NIL; }
+    if ((e.kind == UiEventKind.KeyDown) && !changes) { if (raw own_key(ui, v, t, @e)) { ui.key_there = false; ui.event.kind = UiEventKind.None; ui.again = true; pass NIL; } }
+    int64:before = out.count;
+    TermKey:k = TermKey{ key: e.key, bare: e.bare_key, base: e.base_key, mods: (e.mods & MOD_ALL) | (is ((e.locks & LOCK_CAPS) != 0i64) : MOD_CAPS_LOCK : 0i64) | (is ((e.locks & LOCK_NUM) != 0i64) : MOD_NUM_LOCK : 0i64), how: is (e.kind == UiEventKind.KeyUp) : KeyMove.Release : (is (e.repeat) : KeyMove.Repeat : KeyMove.Press) };
+    drop put_key(out, t, k, ui.event_text[0i64...ui.event_text.count]);
+    if (!changes) { ui.key_there = false; }
+    ui.event.kind = UiEventKind.None;
+    // Who writes wants to see it
+    if (!changes && (e.kind == UiEventKind.KeyDown) && (out.count > before)) { drop see_screen(t); v.into = 0i64; drop keep(ui, v.key, 0i64, ui.now); if (!t.chosen.some) { pass NIL; } drop choose_nothing(t); }
+    pass NIL;
+};
+func:take_text = NIL(Ui->:ui, TermView->:v, Terminal->:t, List<uint8>->:out) never fails {
+    List<uint8>:text = raw list_init::<uint8>(ui.event_text.count + 1i64);
+    drop add_all(@text, ui.event_text[0i64...ui.event_text.count]);
+    UiEvent:e = ui.event;
+    ui.event.kind = UiEventKind.None;
+    if (e.kind == UiEventKind.Text) {
+        List<uint8>:clean = raw list_init::<uint8>(text.count + 1i64);
+        drop clean_text(@clean, text[0i64...text.count], CleanFor.Shell, MOST_PASTE);
+        drop see_screen(t);
+        drop put_written(out, t, clean[0i64...clean.count]);
+        drop keep(ui, v.key, 0i64, ui.now);
+    }
+    else if ((e.kind == UiEventKind.Dropped) && (e.from == 1i64)) { drop paste_files(v, t, text[0i64...text.count], out); }
+    else { drop paste_it(v, t, text[0i64...text.count], out); }
+    pass NIL;
+};
+
+// --- The mouse
+func:mouse_to_program = NIL(Ui->:ui, TermView->:v, Terminal->:t, List<uint8>->:out, CellPlace:c, MouseMove:how, int64:button) never fails {
+    drop put_mouse(out, t, TermMouse{ how: how, button: button, x: c.x, y: c.y, pixel_x: c.pixel_x, pixel_y: c.pixel_y, mods: ui.event.mods & MOD_ALL });
+    pass NIL;
+};
+// The wheel, for a program that wants the mouse or has the screen to itself. What is scrolled by it in the box goes back
+func:wheel_to_program = NIL(Ui->:ui, TermView->:v, Terminal->:t, List<uint8>->:out, CellPlace:c) never fails {
+    UiEvent:e = ui.event;
+    fixed int64:NOTCH = 3456i64;                // what a step of a wheel is: 54 logical pixels
+    bool:mouse = raw wants_mouse(t);
+    int64:row = raw higher(raw on_screen_pixel(v.font.height, ui.scale_120), 64i64);
+    // A step is one report, or three keys; fingers go row by row
+    int64:each = is (e.fine) : row : (is (mouse) : NOTCH : NOTCH / 3i64);
+    v.wheel_y = v.wheel_y + e.dy;
+    v.wheel_x = v.wheel_x + e.dx;
+    int64:n = v.wheel_y / each;
+    v.wheel_y = v.wheel_y - (n * each);
+    int64:left = raw lower(is (n < 0i64) : 0i64 - n : n, 64i64);
+    if (!mouse) { v.wheel_x = 0i64; if (left > 0i64) { discard(raw put_wheel_keys(out, t, is (n > 0i64) : 0i64 - left : left)); } pass NIL; }
+    while (left > 0i64) decreases left { drop mouse_to_program(ui, v, t, out, c, MouseMove.Press, is (n > 0i64) : 4i64 : 5i64); left = left - 1i64; }
+    int64:sides = is (e.fine) : row : NOTCH;
+    n = v.wheel_x / sides;
+    v.wheel_x = v.wheel_x - (n * sides);
+    left = raw lower(is (n < 0i64) : 0i64 - n : n, 64i64);
+    while (left > 0i64) decreases left { drop mouse_to_program(ui, v, t, out, c, MouseMove.Press, is (n > 0i64) : 6i64 : 7i64); left = left - 1i64; }
+    pass NIL;
+};
+// What the pointer is on, looked up again only where it is somewhere else or the text is another one
+func:point_at = NIL(TermView->:v, Terminal->:t, CellPlace:c, bool:there) never fails {
+    if (!there) { if (v.pointed.kind != LinkKind.None) { v.pointed = raw points_nowhere(); } v.pointed_x = -1i64; pass NIL; }
+    if ((c.x == v.pointed_x) && (c.y == v.pointed_y) && (v.pointed_stamp == t.stamp)) { pass NIL; }
+    v.pointed = raw link_at(t, c.x, c.y);
+    v.pointed_x = c.x;
+    v.pointed_y = c.y;
+    v.pointed_stamp = t.stamp;
+    pass NIL;
+};
+func:take_mouse = NIL(Ui->:ui, TermView->:v, Terminal->:t, List<uint8>->:out, GridPlace:g, Motion:was) never fails {
+    UiEvent:e = ui.event;
+    CellPlace:c = raw cell_under(ui, g);
+    int64:key = v.key;
+    bool:shift = (e.mods & MOD_SHIFT) != 0i64;
+    bool:over = raw is_hovered(ui, key);
+    if ((e.kind == UiEventKind.PointerMove) || (e.kind == UiEventKind.ButtonDown) || (e.kind == UiEventKind.Wheel)) { v.ctrl = (e.mods & MOD_CTRL) != 0i64; }
+    if ((e.kind == UiEventKind.KeyDown) || (e.kind == UiEventKind.KeyUp)) { if ((e.key == 65507i64) || (e.key == 65508i64)) { v.ctrl = e.kind == UiEventKind.KeyDown; } }
+    if (e.kind == UiEventKind.FocusOut) { v.ctrl = false; }
+    bool:theirs = (raw wants_mouse(t)) && !(raw is_gone_back(t));
+    if (((e.kind == UiEventKind.Wheel) || (e.kind == UiEventKind.WheelEnd)) && (raw is_under(ui, key)) && !v.ctrl) {
+        if ((theirs && !shift) || (t.alternate && (raw has_mode(t, MODE_WHEEL_KEYS)))) {
+            if (e.kind == UiEventKind.Wheel) { drop wheel_to_program(ui, v, t, out, c); }
+            int64:m = raw memo_of(ui, key);
+            ui.memos[m].scroll_y = was;
+            ui.event.kind = UiEventKind.None;
+            pass NIL;
+        }
+    }
+    if (raw went_down_on(ui, key)) {
+        ui.again = true;
+        v.button = ui.press_button;
+        v.dragged = false;
+        if (theirs && ((ui.press_mods & MOD_SHIFT) == 0i64)) { v.by = 9i64; drop mouse_to_program(ui, v, t, out, c, MouseMove.Press, v.button); ui.event.kind = UiEventKind.None; pass NIL; }
+        v.by = 0i64;
+        if (v.button == BUTTON_LEFT) {
+            int64:times = ((ui.presses - 1i64) % 3i64) + 1i64;
+            if (((ui.press_mods & MOD_SHIFT) != 0i64) && t.chosen.some && (times == 1i64)) { v.by = is (t.chosen.how == ChooseBy.Block) : 4i64 : (is (t.chosen.how == ChooseBy.Word) : 2i64 : (is (t.chosen.how == ChooseBy.Line) : 3i64 : 1i64)); drop choose_to(t, c.half, c.y); v.dragged = true; }
+            else {
+                v.by = is ((ui.press_mods & MOD_ALT) != 0i64) : 4i64 : times;
+                drop choose(t, is (v.by == 4i64) : ChooseBy.Block : (is (v.by == 3i64) : ChooseBy.Line : (is (v.by == 2i64) : ChooseBy.Word : ChooseBy.Cell)), c.half, c.y);
+                v.dragged = v.by > 1i64;
+            }
+        }
+        if (v.button == BUTTON_RIGHT) { v.for_menu = raw link_at(t, c.x, c.y); }
+        if (v.button == BUTTON_MIDDLE) { drop wish(ui, WishKind.PasteChosen, string_bytes(""), 0i64); }
+        pass NIL;
+    }
+    if (v.by == 9i64) {
+        if (e.kind == UiEventKind.PointerMove) { drop mouse_to_program(ui, v, t, out, c, MouseMove.Move, 0i64); }
+        if ((e.kind == UiEventKind.ButtonUp) && (e.button == v.button)) { drop mouse_to_program(ui, v, t, out, c, MouseMove.Release, v.button); v.by = 0i64; ui.event.kind = UiEventKind.None; }
+        if (!(raw is_held(ui, key)) && (v.by == 9i64) && (e.kind != UiEventKind.ButtonUp)) { v.by = 0i64; }
+        pass NIL;
+    }
+    if (v.by > 0i64) {
+        bool:pulls = raw is_held(ui, key);
+        if (pulls && ((e.kind == UiEventKind.PointerMove) || (c.y < 0i64) || (c.y >= t.high))) {
+            if (c.y < 0i64) { drop scroll_by_hand(ui, v, -1i64); } else if (c.y >= t.high) { drop scroll_by_hand(ui, v, 1i64); }
+            drop choose_to(t, c.half, c.y);
+            if (t.chosen.some) { v.dragged = true; }
+        }
+        if ((e.kind == UiEventKind.ButtonUp) && (e.button == v.button)) {
+            v.by = 0i64;
+            if (t.chosen.some) { drop copy_it(ui, v, t, true); if (v.wants.copies) { drop copy_it(ui, v, t, false); } }
+            else if (v.ctrl && !v.dragged) { drop point_at(v, t, c, true); discard(raw press_link(t, @v.pointed)); }
+        }
+        else if (!pulls) { v.by = 0i64; }
+        pass NIL;
+    }
+    if (theirs && !shift && over && (e.kind == UiEventKind.PointerMove) && (ui.pressed == 0i64)) { drop mouse_to_program(ui, v, t, out, c, MouseMove.Move, 0i64); }
+    pass NIL;
+};
+// Somebody chooses beyond the edge: a row at a time
+func:scroll_by_hand = NIL(Ui->:ui, TermView->:v, int64:n) never fails {
+    int64:m = raw memo_of(ui, v.key);
+    drop scroll_to(ui, v.key, false, ui.memos[m].scroll_y.to + raw on_screen_pixel(n * v.font.height, ui.scale_120), 0i64);
+    drop wake_for(ui, v.key, ui.now + 30000000i64, false);
+    pass NIL;
+};
+
+// --- Where it is scrolled to
+// The rows have numbers of their own, and the box counts from the oldest one that there is: when rows come or are forgotten, what somebody looks at stays where it is, and who is at the end stays there
+func:follow_scroll = NIL(Ui->:ui, TermView->:v, Terminal->:t, int64:now_at, int64:room_h) never fails {
+    int64:sc = ui.scale_120;
+    int64:high = v.font.height;
+    int64:most_rows = raw higher((raw all_rows(t)) - t.high, 0i64);
+    int64:most = raw on_screen_pixel(most_rows * high, sc);
+    int64:m = raw memo_of(ui, v.key);
+    int64:moved = now_at - v.scroll;            // by somebody, since the last view
+    if ((moved < 0i64) && (now_at == raw higher(ui.memos[m].inner_h - room_h, 0i64))) { moved = 0i64; }         // or the window has become higher, and there was nothing below
+    bool:ends = !(raw is_gone_back(t));
+    int64:place = is (ends) : most : raw on_screen_pixel((raw rows_above_view(t)) * high, sc) + v.into;
+    bool:to_end = ui.memos[m].scroll_y.to >= v.most;
+    int64:by = place + moved - now_at;
+    if ((by != 0i64) || (ui.memos[m].inner_h < room_h + most)) { drop scroll_along(ui, v.key, by, room_h + most); }
+    if (to_end && (moved != 0i64)) { ui.memos[m].scroll_y.to = most; }
+    int64:want = raw lower(raw higher(place + moved, 0i64), most);
+    if (moved != 0i64) {
+        int64:px = ((want * sc) + 3840i64) / 7680i64;
+        int64:row = px / high;
+        if (row >= most_rows) { drop see_screen(t); v.into = 0i64; }
+        else { int64:there = raw rows_above_view(t); if (row != there) { drop see_from(t, row); } v.into = raw higher(want - raw on_screen_pixel(row * high, sc), 0i64); }
+    }
+    else if (ends) { v.into = 0i64; }
+    v.scroll = want;
+    v.most = most;
+    pass NIL;
+};
+
+// --- Pictures
+fixed int64:BEHIND_ALL = -1073741824i64;        // further back than this they are behind what is behind the text
+func:keep_pictures = NIL(Ui->:ui, TermView->:v, Terminal->:t) never fails {
+    if (v.pictures_stamp == t.pictures.stamp) { pass NIL; }
+    v.pictures_stamp = t.pictures.stamp;
+    int64:to = 0i64;
+    int64:i = 0i64;
+    while (i < v.pictures.count) decreases (v.pictures.count - i) {
+        ShownPicture:q = v.pictures[i];
+        if ((raw picture_with(@t.pictures, q.serial)) >= 0i64) { v.pictures[to] = q; to = to + 1i64; } else { drop forget_picture(ui, q.picture); }
+        i = i + 1i64;
+    }
+    drop list_truncate(@v.pictures, to);
+    pass NIL;
+};
+func:shown_picture = PictureId(Ui->:ui, TermView->:v, Terminal->:t, int64:at) never fails {
+    TermPicture:p = t.pictures.all[at];
+    int64:i = 0i64;
+    while (i < v.pictures.count) decreases (v.pictures.count - i) { if (v.pictures[i].serial == p.serial) { pass v.pictures[i].picture; } i = i + 1i64; }
+    PictureId:n = raw new_picture(ui, p.width, p.height, raw pixels_of(@t.pictures, at), 4i64 * p.width);
+    drop list_push(@v.pictures, ShownPicture{ serial: p.serial, picture: n });
+    pass n;
+};
+// Those from one layer to another
+func:draw_pictures = NIL(Ui->:ui, TermView->:v, Terminal->:t, int64:n, GridPlace:g, Placed:p, int64:from, int64:to) never fails {
+    int64:i = 0i64;
+    while (i < v.placed.count) decreases (v.placed.count - i) {
+        SeenPicture:q = v.placed[i];
+        i = i + 1i64;
+        if ((q.place.layer < from) || (q.place.layer >= to) || (q.at >= t.pictures.all.count)) { continue; }
+        PictureId:k = raw shown_picture(ui, v, t, q.at);
+        if (k.id == 0i64) { continue; }
+        int64:x0 = (q.place.x * g.width) + ((q.place.shift_x * g.width) / CELL);
+        int64:y0 = (q.y * g.height) + ((q.place.shift_y * g.height) / CELL);
+        int64:x1 = x0 + raw higher((q.place.width * g.width) / CELL, 1i64);
+        int64:y1 = y0 + raw higher((q.place.height * g.height) / CELL, 1i64);
+        Drawn:d = raw drawn_quad(BoxQ6{ x0: raw across_at(g, p, x0), y0: raw down_at(g, p, v, y0), x1: raw across_at(g, p, x1), y1: raw down_at(g, p, v, y1) }, 0u32, 0i64);
+        d.kind = DrawnKind.Picture;
+        d.picture = k.id;
+        d.picture_kind = PICTURE_PIXELS;
+        d.part = BoxQ6{ x0: q.place.from_x, y0: q.place.from_y, x1: q.place.from_x + q.place.part_width, y1: q.place.from_y + q.place.part_height };
+        drop draw_in(ui, n, d);
+    }
+    pass NIL;
+};
+
+// --- Drawing
+func:quad = NIL(Ui->:ui, int64:n, GridPlace:g, Placed:p, TermView->:v, int64:x0, int64:y0, int64:x1, int64:y1, uint32:color) never fails {
+    if ((x1 <= x0) || (y1 <= y0)) { pass NIL; }
+    drop draw_in(ui, n, raw drawn_quad(BoxQ6{ x0: raw across_at(g, p, x0), y0: raw down_at(g, p, v, y0), x1: raw across_at(g, p, x1), y1: raw down_at(g, p, v, y1) }, color, 0i64));
+    pass NIL;
+};
+// What is found in the rows that are seen
+func:draw_matches = NIL(Ui->:ui, TermView->:v, Terminal->:t, int64:n, GridPlace:g, Placed:p) never fails {
+    if (!v.search.some || (v.seen.count == 0i64)) { pass NIL; }
+    int64:all = raw matches(t, @v.search);
+    int64:k = raw match_from(t, @v.search, v.seen[0i64].at);
+    uint32:color = raw see_through(ui.theme.warn, 100i64);
+    int64:i = 0i64;
+    while ((i < v.seen.count) && (k < all)) decreases ((v.seen.count - i) + (all - k)) {
+        FoundText:m = raw match_at(t, @v.search, k);
+        Columns:c = raw columns_between(t, v.seen[i].at, m.from, m.to);
+        if (c.to > c.from) { drop quad(ui, n, g, p, v, c.from * g.width, i * g.height, c.to * g.width, (i + 1i64) * g.height, color); }
+        // A match that ends in this row makes room for the next one; one that goes on, or is further down, for the next row
+        bool:below = (i + 1i64 < v.seen.count);
+        if (below) { below = !(raw is_before(m.to, v.seen[i + 1i64].at)); }
+        if (below || (i + 1i64 >= v.seen.count && !(c.to > c.from))) { i = i + 1i64; } else { k = k + 1i64; }
+    }
+    pass NIL;
+};
+func:draw_chosen = NIL(Ui->:ui, TermView->:v, Terminal->:t, int64:n, GridPlace:g, Placed:p, bool:focused) never fails {
+    if (!t.chosen.some) { pass NIL; }
+    int64:i = 0i64;
+    while (i < v.seen.count) decreases (v.seen.count - i) {
+        Columns:c = raw chosen_in_row(t, v.seen[i].at);
+        if (c.to > c.from) { drop quad(ui, n, g, p, v, c.from * g.width, i * g.height, c.to * g.width, (i + 1i64) * g.height, is (focused && ui.active) : ui.theme.mark : raw mix(ui.theme.mark, ui.theme.press, 128i64)); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// The cells of what the pointer is on, underlined
+func:draw_link = NIL(Ui->:ui, TermView->:v, Terminal->:t, int64:n, GridPlace:g, Placed:p) never fails {
+    if (v.pointed.kind == LinkKind.None) { pass NIL; }
+    int64:i = 0i64;
+    while (i < v.seen.count) decreases (v.seen.count - i) {
+        drop list_clear(@v.cells);
+        if (v.pointed.marked != 0i64) { drop put_row(t, v.seen[i].at, @v.cells); }
+        int64:x = 0i64;
+        while (x < t.cols) decreases (t.cols - x) {
+            Columns:c = raw link_in_row(t, @v.pointed, v.seen[i].at, v.cells[0i64...v.cells.count], x);
+            if (c.to <= c.from) { break; }
+            drop quad(ui, n, g, p, v, c.from * g.width, (i * g.height) + v.font.under, c.to * g.width, (i * g.height) + v.font.under + v.font.thick, ui.theme.accent_text);
+            if (v.pointed.marked == 0i64) { break; }
+            x = c.to;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// Beside the rows where a prompt begins: how the command before it has ended
+func:draw_marks = NIL(Ui->:ui, TermView->:v, int64:n, GridPlace:g, Placed:p) never fails {
+    int64:wide = raw higher(g.left / 3i64, 1i64);
+    int64:i = 0i64;
+    while (i < v.seen.count) decreases (v.seen.count - i) {
+        ShownRow:r = v.seen[i];
+        if ((r.flags & ROW_HAS_CODE) != 0i64) { drop quad(ui, n, g, p, v, 0i64 - g.left + wide, (i * g.height) + 2i64, 0i64 - g.left + (2i64 * wide), ((i + 1i64) * g.height) - 2i64, is (r.code == 0i64) : ui.theme.good : ui.theme.bad); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+func:find_cursor = CursorSeen(TermView->:v, Terminal->:t) never fails {
+    CursorSeen:c = CursorSeen{ there: false, row: 0i64, x: t.at.x, cells: 1i64, shape: t.shape, blinks: raw has_mode(t, MODE_BLINK) };
+    Anchor:top = raw screen_top(t);
+    int64:line = top.line + t.at.y;
+    int64:i = v.seen.count - 1i64;
+    while (i >= 0i64) decreases i { if (!v.seen[i].at.cold && (v.seen[i].at.line == line)) { c.row = i; c.there = raw has_mode(t, MODE_CURSOR); break; } i = i - 1i64; }
+    if (i < 0i64) { c.row = -1i64; pass c; }
+    drop list_clear(@v.cells);
+    drop put_row(t, v.seen[i].at, @v.cells);
+    if (c.x < v.cells.count) { if (((v.cells[c.x].look & SPACER) != 0u16) && (c.x > 0i64)) { if ((v.cells[c.x - 1i64].look & WIDE) != 0u16) { c.x = c.x - 1i64; } } if ((v.cells[c.x].look & WIDE) != 0u16) { c.cells = 2i64; } }
+    pass c;
+};
+func:draw_cursor = NIL(Ui->:ui, TermView->:v, Terminal->:t, int64:n, GridPlace:g, Placed:p, bool:focused) never fails {
+    CursorSeen:c = v.cursor;
+    if (c.row < 0i64) { pass NIL; }
+    uint32:color = 4278190080u32 | t.colors[COLOR_CURSOR];
+    int64:x0 = c.x * g.width;
+    int64:y0 = c.row * g.height;
+    int64:x1 = x0 + (c.cells * g.width);
+    int64:y1 = y0 + g.height;
+    int64:thick = raw higher((ui.scale_120 + 60i64) / 120i64, 1i64);
+    if (!focused || !ui.active) {
+        if (!c.there) { pass NIL; }
+        drop quad(ui, n, g, p, v, x0, y0, x1, y0 + thick, color);
+        drop quad(ui, n, g, p, v, x0, y1 - thick, x1, y1, color);
+        drop quad(ui, n, g, p, v, x0, y0 + thick, x0 + thick, y1 - thick, color);
+        drop quad(ui, n, g, p, v, x1 - thick, y0 + thick, x1, y1 - thick, color);
+        pass NIL;
+    }
+    if (c.shape == CursorShape.Bar) { x1 = x0 + (2i64 * thick); }
+    if (c.shape == CursorShape.Underline) { y0 = y1 - (2i64 * thick); }
+    Drawn:d = raw drawn_quad(BoxQ6{ x0: raw across_at(g, p, x0), y0: raw down_at(g, p, v, y0), x1: raw across_at(g, p, x1), y1: raw down_at(g, p, v, y1) }, is (c.there) : color : 0u32, 0i64);
+    d.kind = DrawnKind.Caret;
+    // What stands there is seen in the colour of the paper, and comes and goes with the cursor
+    bool:over = c.there && (c.shape == CursorShape.Block);
+    if (over) { drop fill_cell(@v.rows, t, @v.font, raw engine_of(ui), raw session_of(ui), @v.under, v.seen[c.row].at, c.x, raw paper_of(t)); d.lines = v.under.drawn.count; }
+    drop draw_in(ui, n, d);
+    if (over) { drop put_fragment(ui, n, @v.under, raw across_at(g, p, 0i64), raw down_at(g, p, v, c.row * g.height), false); }
+    pass NIL;
+};
+// What an input method is working on, over the cells behind the cursor
+func:draw_preedit = NIL(Ui->:ui, TermView->:v, Terminal->:t, int64:n, GridPlace:g, Placed:p) never fails {
+    if ((ui.preedit.count == 0i64) || (v.cursor.row < 0i64)) { pass NIL; }
+    TextEngine->:e = raw engine_of(ui);
+    SpanStyle:s = raw plain_style(raw font_families(@e.fonts, v.wants.families), v.font.size, 4278190080u32 | t.colors[COLOR_INK]);
+    s.underline = TextLineKind.Solid;
+    StyleSpan[1]:spans = [StyleSpan{ from: 0i64, style: raw text_style(e, s) }];
+    ParagraphStyle:ps = raw paragraph_style();
+    ps.scale_120 = ui.scale_120;
+    int64:k = raw text_box_of(ui, raw mixed(v.key, 32416190071i64));
+    drop set_text(@ui.texts[k].p, ui.preedit[0i64...ui.preedit.count], spans[0i64...1i64], ps);
+    drop lay_out_kept(e, raw session_of(ui), @ui.texts, k, 1073741824i64);
+    int64:x = raw across_at(g, p, v.cursor.x * g.width);
+    int64:y = raw down_at(g, p, v, v.cursor.row * g.height);
+    // Where it has no room behind the cursor it begins further to the left
+    int64:wide = ui.texts[k].p.width;
+    int64:stop = raw across_at(g, p, t.cols * g.width);
+    if (x + wide > stop) { x = raw higher(stop - wide, raw across_at(g, p, 0i64)); }
+    drop draw_in(ui, n, raw drawn_quad(BoxQ6{ x0: x, y0: y, x1: x + wide + 64i64, y1: y + raw on_screen_pixel(g.height, g.scale) }, 4278190080u32 | t.colors[COLOR_PAPER], 0i64));
+    Drawn:d = raw drawn_quad(BoxQ6{ x0: x, y0: y, x1: x, y1: y }, 0u32, 0i64);
+    d.kind = DrawnKind.Text;
+    d.text = k;
+    drop draw_in(ui, n, d);
+    pass NIL;
+};
+
+// --- For a screen reader
+// The rows that are seen, as one text: where a row goes on there's no newline, and nothing is said of blanks at its end. Says which byte the cursor stands on
+func:tell_rows = int64(TermView->:v, Terminal->:t) never fails {
+    drop list_clear(@v.told);
+    int64:caret = -1i64;
+    int64:i = 0i64;
+    int64:last = v.seen.count;
+    while (i < last) decreases (last - i) {
+        ShownRow:r = v.seen[i];
+        drop list_clear(@v.cells);
+        drop put_row(t, r.at, @v.cells);
+        bool:goes_on = (r.flags & ROW_GOES_ON) != 0i64;
+        int64:stop = v.cells.count;
+        if (!goes_on) { while (stop > 0i64) decreases stop { if (v.cells[stop - 1i64].text != 32u32) { break; } stop = stop - 1i64; } }
+        if ((i == v.cursor.row) && (v.cursor.x > stop)) { stop = raw lower(v.cursor.x, v.cells.count); }
+        int64:x = 0i64;
+        while (x < stop) decreases (stop - x) { if ((i == v.cursor.row) && (x == v.cursor.x)) { caret = v.told.count; } drop add_cell_text(t, v.cells[x], @v.told); x = x + 1i64; }
+        if ((i == v.cursor.row) && (caret < 0i64)) { caret = v.told.count; }
+        if (!goes_on && (i + 1i64 < last)) { drop list_push(@v.told, 10u8); }
+        i = i + 1i64;
+    }
+    // Empty rows below the last one that has something, and below the cursor, aren't worth a word
+    int64:to = v.told.count;
+    while ((to > 0i64) && (to > caret)) decreases to { if (v.told[to - 1i64] != 10u8) { break; } to = to - 1i64; }
+    drop list_truncate(@v.told, to);
+    pass is (caret < 0i64) : to : caret;
+};
+
+// It won't be seen any more: the pictures that the renderer has of it go
+pub func:forget_view = NIL(Ui->:ui, TermView->:v) never fails {
+    int64:i = 0i64;
+    while (i < v.pictures.count) decreases (v.pictures.count - i) { drop forget_picture(ui, v.pictures[i].picture); i = i + 1i64; }
+    drop list_clear(@v.pictures);
+    v.pictures_stamp = -1i64;
+    pass NIL;
+};
+
+// --- All of it
+pub func:terminal_view = TermUsed(Ui->:ui, string:name, TermView->:v, Terminal->:t, List<uint8>->:out) never fails {
+    drop known_as(ui, name);
+    int64:key = raw coming_key(ui);
+    v.key = key;
+    bool:focused = ui.focus == key;
+    TermUsed:used = TermUsed{ key: key, focused: focused, resized: false };
+    t.now_us = ui.now / 1000i64;
+    if (v.wants.own_colors) { drop use_scheme(t, ui.theme.kind != ThemeKind.Light, ui.theme.text, ui.theme.sunken, ui.theme.text); }
+    discard(raw use_cell_font(@v.font, raw engine_of(ui), raw session_of(ui), ui.scale_120, v.wants.families, raw higher(v.wants.size + v.larger, 1i64) << 6i64, v.wants.leading));
+    v.rows.bold_is_bright = v.wants.bold_is_bright;
+
+    // How many columns and rows there's room for
+    Placed:p = raw place_of(ui, key);
+    GridPlace:g = raw grid_place(ui, v, p);
+    int64:room_h = raw higher(p.room_h, 0i64);
+    if ((p.room_w > 0i64) && (p.room_h > 0i64)) {
+        int64:cols = raw between(((((p.room_w * ui.scale_120) + 3840i64) / 7680i64) - (2i64 * g.left)) / g.width, 1i64, MOST_COLS);
+        v.sized = true;
+        int64:high = raw between(((((p.room_h * ui.scale_120) + 3840i64) / 7680i64) - (2i64 * g.top)) / g.height, 1i64, MOST_ROWS);
+        if ((cols != t.cols) || (high != t.high) || (t.cell_width != g.width) || (t.cell_height != g.height)) {
+            t.cell_width = g.width;
+            t.cell_height = g.height;
+            drop set_size(t, cols, high);
+            used.resized = true;
+            v.holds_since = 0i64;
+            drop list_clear(@v.seen);
+        }
+    }
+
+    // What somebody does. Escape and then Tab is something that one writes here: Ctrl+F6 leads out of it instead, and Ctrl+Shift+F6 to what is before it
+    if (focused) {
+        ui.tab_leaves = false;
+        if (ui.key_there && (ui.event.key == KEY_F1 + 5i64) && ((ui.event.mods & MOD_ALL & ~MOD_SHIFT) == MOD_CTRL)) { ui.key_there = false; ui.event.kind = UiEventKind.None; drop move_focus(ui, (ui.event.mods & MOD_SHIFT) != 0i64); focused = ui.focus == key; ui.again = true; }
+    }
+    drop put_focus(out, t, focused && ui.active);
+    if ((focused && ui.active) != v.had_keys) { v.had_keys = focused && ui.active; drop keep(ui, key, 0i64, ui.now); }        // the cursor is there first, and blinks then
+    if (focused) { drop hear_keys_up(ui); } else if (ui.event.kind == UiEventKind.FocusOut) { drop no_keys_held(t); }
+    if ((p.width > 0i64) && (v.seen.count > 0i64)) { drop take_mouse(ui, v, t, out, g, v.motion); }
+    if (focused) {
+        if ((ui.event.kind == UiEventKind.KeyDown) || (ui.event.kind == UiEventKind.KeyUp)) { drop take_keys(ui, v, t, out); }
+        if ((ui.event.kind == UiEventKind.Text) || (ui.event.kind == UiEventKind.Paste) || (ui.event.kind == UiEventKind.Dropped)) { drop take_text(ui, v, t, out); }
+    }
+    drop hear_events(ui, v, t);
+    drop follow_scroll(ui, v, t, (raw place_of(ui, key)).scroll_y, room_h);
+    g = raw grid_place(ui, v, p);
+
+    // Something that is found while nobody waits for it
+    v.searches = false;
+    if (v.search.some) {
+        int64:stop = mono_now() + 2000000i64;
+        bool:more = true;
+        while (more) unbounded { more = raw search_on(t, @v.search, 256i64); if (mono_now() >= stop) { break; } }
+        v.searches = more;
+        if (more) { drop wake_for(ui, key, ui.now, false); }
+    }
+
+    // While a program says that it is drawing, what was there before stays, for a tenth of a second at most
+    bool:holds = false;
+    if ((raw has_mode(t, MODE_SYNC)) && (v.seen.count > 0i64)) {
+        if (v.holds_since == 0i64) { v.holds_since = t.now_us; }
+        int64:left = 100000i64 - (t.now_us - (raw lower(v.holds_since, t.sync_since)));
+        holds = left > 0i64;
+        if (holds) { t.wants_frame = true; v.frames_held = v.frames_held + 1i64; drop wake_for(ui, key, ui.now + (left * 1000i64), false); }
+    }
+    if (!holds) {
+        v.holds_since = 0i64;
+        t.wants_frame = false;
+        drop list_clear(@v.seen);
+        drop seen_rows(t, @v.seen);
+        // Where the first row is only seen in part there's another one at the end
+        if ((v.into > 0i64) && (v.seen.count > 0i64)) { drop one_more_row(t, @v.seen); }
+        v.cursor = raw find_cursor(v, t);
+        int64:made_for = raw mixed(raw mixed(raw mixed(raw mixed(HASH_START, v.font.stamp), t.colors_stamp), t.cols), (t.cold.taken << 1i64) | (is (v.wants.bold_is_bright) : 1i64 : 0i64));
+        drop begin_fragments(@v.rows);
+        drop list_clear(@v.slots);
+        int64:i = 0i64;
+        while (i < v.seen.count) decreases (v.seen.count - i) { drop list_push(@v.slots, raw fragment_of(@v.rows, t, @v.font, raw engine_of(ui), raw session_of(ui), v.seen[i], made_for)); i = i + 1i64; }
+        drop keep_pictures(ui, v, t);
+        drop list_clear(@v.placed);
+        drop seen_pictures(t, v.seen[0i64...v.seen.count], @v.placed);
+    }
+    CellPlace:here = raw cell_under(ui, g);
+    drop point_at(v, t, here, v.ctrl && (raw is_hovered(ui, key)) && (ui.pressed == 0i64) && (here.y < v.seen.count));
+
+    // The box that scrolls, and the one in it that is as high as all rows
+    bool:program_has_it = (raw wants_mouse(t)) && !(raw is_gone_back(t)) && ((ui.event.mods & MOD_SHIFT) == 0i64);
+    Look:l = raw look(raw fill_style(raw column_style(0i64)));
+    l.flags = CLICKS | DRAGS | FOCUSES | SCROLLS | BLOCKS | TAKES_TEXT | TAKES_TAB | TAKES_ENTER | WATCHES_SIZE;
+    l.back = raw paper_of(t);
+    l.role = Role.Terminal;
+    l.pointer = is (v.pointed.kind != LinkKind.None) : Pointer.Hand : (is (program_has_it) : Pointer.Arrow : Pointer.Text);
+    discard(raw open_box(ui, l));
+    int64:outer = raw open_node(ui);
+    if (t.title.count > 0i64) { drop name_node(ui, outer, t.title[0i64...t.title.count]); } else { drop name_node(ui, outer, string_bytes(name)); }
+    if (raw is_told(ui)) {
+        int64:caret = raw tell_rows(v, t);
+        int64:from = raw value_first(ui, v.told.count, caret);
+        int64:to = raw value_last(ui, v.told.count, caret);
+        ui.nodes[outer].value_from = ui.words.count;
+        drop add_all(@ui.words, v.told[from...to]);
+        ui.nodes[outer].value_to = ui.words.count;
+        drop value_is_text(ui, outer, from, v.told.count, caret, caret);
+    }
+    Look:c = raw look(raw box_style());
+    c.box.shrink = 0i64;
+    c.box.own = Place.Start;
+    int64:n = raw put_fixed(ui, c, 64i64, room_h + v.most);
+    drop close_box(ui);
+    v.motion = ui.memos[raw memo_of(ui, key)].scroll_y;
+    if (p.width <= 0i64) { pass used; }
+
+    // From the back to the front
+    drop draw_pictures(ui, v, t, n, g, p, -9223372036854775807i64, BEHIND_ALL);
+    int64:i = 0i64;
+    while (i < v.slots.count) decreases (v.slots.count - i) { drop put_fragment(ui, n, @v.rows.all[v.slots[i]], raw across_at(g, p, 0i64), raw down_at(g, p, v, i * g.height), true); i = i + 1i64; }
+    drop draw_pictures(ui, v, t, n, g, p, BEHIND_ALL, 0i64);
+    drop draw_matches(ui, v, t, n, g, p);
+    drop draw_chosen(ui, v, t, n, g, p, focused);
+    i = 0i64;
+    while (i < v.slots.count) decreases (v.slots.count - i) { drop put_fragment(ui, n, @v.rows.all[v.slots[i]], raw across_at(g, p, 0i64), raw down_at(g, p, v, i * g.height), false); i = i + 1i64; }
+    drop draw_pictures(ui, v, t, n, g, p, 0i64, 9223372036854775807i64);
+    drop draw_link(ui, v, t, n, g, p);
+    drop draw_marks(ui, v, n, g, p);
+    if (focused) { ui.caret_since = is (v.cursor.blinks) : raw kept(ui, key, 0i64) : -1i64; ui.typing = true; }
+    drop draw_cursor(ui, v, t, n, g, p, focused);
+    if (focused) { drop draw_preedit(ui, v, t, n, g, p); }
+    if (ui.now < v.flash_until) {
+        int64:b = 128i64;
+        uint32:color = ui.theme.accent;
+        drop draw_in(ui, n, raw drawn_quad(BoxQ6{ x0: 0i64, y0: v.scroll, x1: p.room_w, y1: v.scroll + b }, color, 0i64));
+        drop draw_in(ui, n, raw drawn_quad(BoxQ6{ x0: 0i64, y0: v.scroll + p.room_h - b, x1: p.room_w, y1: v.scroll + p.room_h }, color, 0i64));
+        drop draw_in(ui, n, raw drawn_quad(BoxQ6{ x0: 0i64, y0: v.scroll + b, x1: b, y1: v.scroll + p.room_h - b }, color, 0i64));
+        drop draw_in(ui, n, raw drawn_quad(BoxQ6{ x0: p.room_w - b, y0: v.scroll + b, x1: p.room_w, y1: v.scroll + p.room_h - b }, color, 0i64));
+        drop wake_for(ui, key, v.flash_until, false);
+    }
+    pass used;
+};
+func:one_more_row = NIL(Terminal->:t, List<ShownRow>->:seen) never fails {
+    Anchor:a = raw row_after(t, (<-seen)[seen.count - 1i64].at);
+    if (raw is_nowhere(a)) { pass NIL; }
+    drop list_push(seen, raw seen_row_at(t, a));
+    pass NIL;
+};

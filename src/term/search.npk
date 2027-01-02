@@ -1,0 +1,213 @@
+mod:search;
+
+// Looking for a text in everything that there is, a little at a time, so that nobody waits for it. Case counts only where somebody has written a capital.
+use "../contracts/term_types.npk".*;
+use "../../../npkgui/src/text/utf8.npk".{Char, char_at, put_char};
+use "./cold_lines.npk".*;
+use "./lines.npk".*;
+use "./page.npk".*;
+use "./term_state.npk".*;
+use "./view.npk".*;
+use "./words.npk".*;
+
+// --- Small letters, for the scripts that have capitals and that terminals see most: Latin, Greek, Cyrillic and Armenian
+func:is_in = bool(uint32:c, uint32:a, uint32:b) pure never fails { pass (c >= a) && (c <= b); };
+pub func:small = uint32(uint32:c) pure never fails {
+    if (c < 192u32) { pass is (raw is_in(c, 65u32, 90u32)) : c + 32u32 : c; }
+    if (c < 384u32) {
+        if (c < 223u32) { pass is (c == 215u32) : c : c + 32u32; }
+        if (c < 256u32) { pass c; }
+        // In pairs, the capital first: at even numbers, and between two gaps at odd ones
+        if (c == 376u32) { pass 255u32; }
+        if ((c == 304u32) || (c == 305u32) || (c == 312u32) || (c == 329u32) || (c == 383u32)) { pass c; }
+        bool:odd = (raw is_in(c, 313u32, 328u32)) || (c >= 377u32);
+        pass is (((c & 1u32) != 0u32) == odd) : c + 1u32 : c;
+    }
+    if (c < 880u32) { pass c; }
+    if (c < 1024u32) {
+        if (raw is_in(c, 913u32, 939u32)) { pass is (c == 930u32) : c : c + 32u32; }
+        if (c == 962u32) { pass 963u32; }
+        if (c == 902u32) { pass 940u32; }
+        if (raw is_in(c, 904u32, 906u32)) { pass c + 37u32; }
+        if (c == 908u32) { pass 972u32; }
+        if (raw is_in(c, 910u32, 911u32)) { pass c + 63u32; }
+        pass c;
+    }
+    if (c < 1040u32) { pass c + 80u32; }
+    if (c < 1072u32) { pass c + 32u32; }
+    if (raw is_in(c, 1120u32, 1153u32)) { pass c | 1u32; }
+    if ((raw is_in(c, 1162u32, 1215u32)) || (raw is_in(c, 1232u32, 1327u32))) { pass c | 1u32; }
+    if (raw is_in(c, 1329u32, 1366u32)) { pass c + 48u32; }
+    if ((raw is_in(c, 7680u32, 7829u32)) || (raw is_in(c, 7840u32, 7935u32))) { pass c | 1u32; }
+    if (raw is_in(c, 65313u32, 65338u32)) { pass c + 32u32; }
+    pass c;
+};
+
+// --- What is looked for
+#[derive(Copy)]
+pub struct:FoundText = { Anchor:from; Anchor:to; };                                 // both are in it
+pub struct:Search = {
+    bool:some;
+    List<uint32>:wanted;                        // the characters, small where `any_case`
+    List<uint8>:part;                           // the longest piece of it in ASCII: a line without this can't have it
+    bool:any_case;
+    // Lines that are out of sight for long are looked at once, from the newest one back, and those that come in the meantime
+    int64:low; int64:high;                      // from `low` to before `high` all of them are done
+    List<FoundText>:back; List<FoundText>:ahead;        // what was found in them: from the newest one back, and those that came later
+    List<FoundText>:hot; int64:hot_stamp; int64:hot_first;                          // and in the rows that are still cells
+    bool:is_full;
+};
+pub fixed int64:MOST_MATCHES = 100000i64;
+pub fixed int64:MOST_WANTED = 1024i64;          // bytes
+pub func:no_search = Search() never fails {
+    pass Search{ some: false, wanted: raw list_init::<uint32>(8i64), part: raw list_init::<uint8>(8i64), any_case: true, low: 0i64, high: 0i64, back: raw list_init::<FoundText>(0i64), ahead: raw list_init::<FoundText>(0i64), hot: raw list_init::<FoundText>(0i64), hot_stamp: -1i64, hot_first: -1i64, is_full: false };
+};
+pub func:end_search = NIL(Search->:s) never fails { s.some = false; drop list_clear(@s.wanted); drop list_clear(@s.part); drop list_clear(@s.back); drop list_clear(@s.ahead); drop list_clear(@s.hot); s.hot_stamp = -1i64; s.is_full = false; pass NIL; };
+pub func:begin_search = NIL(Terminal->:t, Search->:s, fixed uint8[]:text) never fails {
+    drop end_search(s);
+    fixed uint8[]:b = text[0i64...(is (text.len > MOST_WANTED) : MOST_WANTED : text.len)];
+    int64:i = 0i64;
+    s.any_case = true;
+    while (i < b.len) decreases (b.len - i) { Char:c = raw char_at(b, i); i = i + (is (c.size < 1i64) : 1i64 : c.size); drop list_push(@s.wanted, c.c); if (((raw small(c.c)) != c.c) && (c.c != 962u32)) { s.any_case = false; } }
+    i = 0i64;
+    while (s.any_case && (i < s.wanted.count)) decreases (s.wanted.count - i) { s.wanted[i] = raw small(s.wanted[i]); i = i + 1i64; }
+    if (s.wanted.count == 0i64) { pass NIL; }
+    // The longest piece in ASCII
+    int64:best = 0i64; int64:from = 0i64;
+    int64:run = 0i64;
+    i = 0i64;
+    while (i < s.wanted.count) decreases (s.wanted.count - i) { if (s.wanted[i] < 128u32) { run = run + 1i64; if (run > best) { best = run; from = i + 1i64 - run; } } else { run = 0i64; } i = i + 1i64; }
+    i = 0i64;
+    while (i < best) decreases (best - i) { drop list_push(@s.part, s.wanted[from + i] =>! uint8); i = i + 1i64; }
+    s.some = true;
+    s.high = t.cold.first + t.cold.lines;
+    s.low = s.high;
+    pass NIL;
+};
+
+// --- One line
+func:char_of = uint32(uint32:c, bool:any_case) pure never fails { pass is (any_case) : raw small(c) : c; };
+// Everything that is found in the line `w`, from its beginning to its end, and nothing twice
+func:find_in = NIL(Terminal->:t, Search->:s, WholeLine->:w, bool:back, List<FoundText>->:out) never fails {
+    List<uint32>:chars = raw list_init::<uint32>(w.cells.count);
+    List<int32>:cells = raw list_init::<int32>(w.cells.count);
+    int64:i = 0i64;
+    while (i < w.cells.count) decreases (w.cells.count - i) {
+        TermCell:c = w.cells[i];
+        if ((c.look & SPACER) == 0u16) {
+            if ((c.text & CLUSTER) == 0u32) { drop list_push(@chars, raw char_of(c.text, s.any_case)); drop list_push(@cells, i =>! int32); }
+            else { uint32[]:k = raw cluster(@t.words, (c.text & ~CLUSTER) => int64); int64:j = 0i64; while (j < k.len) decreases (k.len - j) { drop list_push(@chars, raw char_of(k[j], s.any_case)); drop list_push(@cells, i =>! int32); j = j + 1i64; } }
+        }
+        i = i +% 1i64;
+    }
+    int64:n = s.wanted.count;
+    int64:first = out.count;
+    i = 0i64;
+    uint32:head = s.wanted[0i64];
+    while (i + n <= chars.count) decreases (chars.count - i) {
+        if (chars[i] != head) { i = i +% 1i64; continue; }
+        int64:k = 1i64;
+        while (k < n) decreases (n - k) { if (chars[i + k] != s.wanted[k]) { break; } k = k + 1i64; }
+        if (k < n) { i = i + 1i64; continue; }
+        int64:to = cells[i + n - 1i64] => int64;
+        if ((w.cells[to].look & WIDE) != 0u16) { to = is (to + 1i64 < w.cells.count) : to + 1i64 : to; }
+        drop list_push(out, FoundText{ from: raw place_of_cell(w, cells[i] => int64), to: raw place_of_cell(w, to) });
+        // The same cell isn't found twice, though there may be several characters in it
+        i = i + n;
+        int64:here = cells[i - 1i64] => int64;
+        while (i < chars.count) decreases (chars.count - i) { if ((cells[i] => int64) != here) { break; } i = i + 1i64; }
+    }
+    // Who goes back wants the last one first
+    if (back) {
+        int64:a = first;
+        int64:b = out.count - 1i64;
+        while (a < b) decreases (b - a) { FoundText:m = (<-out)[a]; (<-out)[a] = (<-out)[b]; (<-out)[b] = m; a = a + 1i64; b = b - 1i64; }
+    }
+    pass NIL;
+};
+func:look_at_line = NIL(Terminal->:t, Search->:s, int64:line, bool:back) never fails {
+    if (!(raw may_have(@t.cold, line, s.part[0i64...s.part.count], s.any_case))) { pass NIL; }
+    WholeLine:w = raw no_line();
+    drop read_whole(t, Anchor{ cold: true, line: line, cell: 0i64 }, @w);
+    if (back) { drop find_in(t, s, @w, true, @s.back); } else { drop find_in(t, s, @w, false, @s.ahead); }
+    if (s.back.count + s.ahead.count >= MOST_MATCHES) { s.is_full = true; }
+    pass NIL;
+};
+
+// --- All of them
+// Lines go back to being rows when the terminal becomes higher, and the oldest ones are forgotten
+func:forget_gone = NIL(Terminal->:t, Search->:s) never fails {
+    int64:first = t.cold.first;
+    int64:stop = t.cold.first + t.cold.lines;
+    while (s.ahead.count > 0i64) decreases s.ahead.count { if (s.ahead[s.ahead.count - 1i64].from.line < stop) { break; } drop list_truncate(@s.ahead, s.ahead.count - 1i64); }
+    while (s.back.count > 0i64) decreases s.back.count { if (s.back[s.back.count - 1i64].from.line >= first) { break; } drop list_truncate(@s.back, s.back.count - 1i64); }
+    int64:n = 0i64;
+    while (n < s.back.count) decreases (s.back.count - n) { if (s.back[n].from.line < stop) { break; } n = n + 1i64; }
+    if (n > 0i64) { int64:i = n; while (i < s.back.count) decreases (s.back.count - i) { s.back[i - n] = s.back[i]; i = i + 1i64; } drop list_truncate(@s.back, s.back.count - n); }
+    n = 0i64;
+    while (n < s.ahead.count) decreases (s.ahead.count - n) { if (s.ahead[n].from.line >= first) { break; } n = n + 1i64; }
+    if (n > 0i64) { int64:i = n; while (i < s.ahead.count) decreases (s.ahead.count - i) { s.ahead[i - n] = s.ahead[i]; i = i + 1i64; } drop list_truncate(@s.ahead, s.ahead.count - n); }
+    s.high = raw between(s.high, first, stop);
+    s.low = raw between(s.low, first, s.high);
+    pass NIL;
+};
+// At most `lines` more of them. Whether there is something left to do
+pub func:search_on = bool(Terminal->:t, Search->:s, int64:lines) never fails {
+    if (!s.some) { pass false; }
+    drop forget_gone(t, s);
+    int64:left = lines;
+    int64:stop = t.cold.first + t.cold.lines;
+    while ((left > 0i64) && (s.high < stop) && !s.is_full) decreases left { drop look_at_line(t, s, s.high, false); s.high = s.high + 1i64; left = left - 1i64; }
+    while ((left > 0i64) && (s.low > t.cold.first) && !s.is_full) decreases left { s.low = s.low - 1i64; drop look_at_line(t, s, s.low, true); left = left - 1i64; }
+    pass !s.is_full && ((s.high < stop) || (s.low > t.cold.first));
+};
+// What is in the rows that are still cells, which may be others each time
+pub func:search_rows = NIL(Terminal->:t, Search->:s) never fails {
+    Page->:p = raw page_of(t);
+    int64:mark = is (t.alternate) : -2i64 - p.passed : p.passed;
+    if (!s.some || ((s.hot_stamp == t.stamp) && (s.hot_first == mark))) { pass NIL; }
+    s.hot_stamp = t.stamp;
+    s.hot_first = mark;
+    drop list_clear(@s.hot);
+    Anchor:a = is (!t.alternate && t.cold.unfinished) : Anchor{ cold: true, line: t.cold.first + t.cold.lines, cell: 0i64 } : Anchor{ cold: false, line: p.passed, cell: 0i64 };
+    WholeLine:w = raw no_line();
+    while (!(raw is_nowhere(a)) && (s.hot.count < MOST_MATCHES)) unbounded { drop read_whole(t, a, @w); drop find_in(t, s, @w, false, @s.hot); a = raw line_behind(t, a); }
+    pass NIL;
+};
+pub func:matches = int64(Terminal->:t, Search->:s) never fails { drop search_rows(t, s); pass is (t.alternate) : s.hot.count : s.back.count + s.ahead.count + s.hot.count; };
+// All of them in order, from the oldest one: the match `n`
+pub func:match_at = FoundText(Terminal->:t, Search->:s, int64:n) never fails {
+    if (t.alternate) { pass s.hot[n]; }
+    if (n < s.back.count) { pass s.back[s.back.count - 1i64 - n]; }
+    if (n < s.back.count + s.ahead.count) { pass s.ahead[n - s.back.count]; }
+    pass s.hot[n - s.back.count - s.ahead.count];
+};
+// The number of the first match that doesn't end before the place
+pub func:match_from = int64(Terminal->:t, Search->:s, Anchor:a) never fails {
+    int64:low = 0i64;
+    int64:high = raw matches(t, s);
+    while (low < high) decreases (high - low) { int64:m = (low + high) / 2i64; if (raw is_before((raw match_at(t, s, m)).to, a)) { low = m + 1i64; } else { high = m; } }
+    pass low;
+};
+// The next one, or the one before, from what is chosen on, or from what is seen. It's chosen, and can be seen. Its number, or -1
+pub func:go_to_match = int64(Terminal->:t, Search->:s, bool:back) never fails {
+    int64:n = raw matches(t, s);
+    if (n == 0i64) { pass -1i64; }
+    int64:k = 0i64;
+    if (t.chosen.some) { k = (raw match_from(t, s, t.chosen.from)) + (is (back) : -1i64 : 0i64); if (!back) { if (k < n) { if (!(raw is_before(t.chosen.from, (raw match_at(t, s, k)).from))) { k = k + 1i64; } } } }
+    else {
+        // The newest one that is seen is the one that somebody wants first
+        Anchor:a = raw first_seen(t);
+        int64:y = t.high;
+        while (back && (y > 0i64)) decreases y { y = y - 1i64; Anchor:b = raw row_after(t, a); if (raw is_nowhere(b)) { a.cell = a.cell + t.cols; break; } a = b; }
+        k = (raw match_from(t, s, a)) + (is (back) : -1i64 : 0i64);
+    }
+    k = is (k < 0i64) : n - 1i64 : (is (k >= n) : 0i64 : k);
+    FoundText:m = raw match_at(t, s, k);
+    t.chosen = NOTHING_CHOSEN;
+    t.chosen.some = true;
+    t.chosen.from = m.from;
+    t.chosen.to = m.to;
+    drop see_place(t, m.from);
+    pass k;
+};

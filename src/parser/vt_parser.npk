@@ -1,0 +1,317 @@
+mod:vt_parser;
+
+// What a program sends, cut into text, controls and sequences. This is the machine of Paul Williams for a VT500, for a time in which everything is UTF-8:
+//
+// - UTF-8 is only decoded where there is text. What isn't well-formed is U+FFFD, once for each part that Unicode calls a maximal subpart.
+// - The controls from 0x80 to 0x9F don't exist. As bytes they're UTF-8 that is wrong, and as characters they're nothing.
+// - Inside of a string every byte from 0x80 on belongs to it. OSC ends with ST or BEL, and DCS and APC only with ST; whatever else breaks it off takes it away.
+// - A string that is too long is taken away as a whole. Half of an address or of a clipboard would be something else.
+//
+// Every byte leads somewhere in every state, and nothing is kept but what stands below. Who listens is known when this is compiled, so that there's no list of actions between the two.
+
+pub fixed int64:MOST_PARAMS = 32i64;
+pub fixed int64:MOST_PARAM = 65535i64;
+pub fixed int64:MOST_STRING = 65536i64;         // bytes of an OSC, a DCS or a part of a picture
+pub fixed int64:MOST_COPY = 1048576i64;         // of an OSC 52, which brings a clipboard
+
+// Everything in front of the last byte of a sequence. Parameters behind a colon belong to the one before them: bit i of `parts` is set for such a one, and bit i of `given` where there is a number at all
+#[derive(Copy)]
+pub struct:VtSequence = {
+    uint8:mark;                                 // one of < = > ? behind CSI, or 0
+    uint8:middle; uint8:second;                 // bytes from 0x20 to 0x2F, or 0
+    uint8:last;
+    int64:count;
+    int64[32]:values;
+    uint64:parts;
+    uint64:given;
+};
+pub trait:VtSink = {
+    func:ascii = NIL(Self->:self, fixed uint8[]:run) never fails;                       // 0x20 to 0x7E, one or more
+    func:scalar = NIL(Self->:self, uint32:c) never fails;                               // from U+00A0 on
+    func:control = NIL(Self->:self, uint8:c) never fails;                               // below 0x20
+    func:escape = NIL(Self->:self, VtSequence->:q) never fails;
+    func:csi = NIL(Self->:self, VtSequence->:q) never fails;
+    func:osc = NIL(Self->:self, fixed uint8[]:text, bool:bell) never fails;              // `bell`: it has ended with BEL, and so does an answer
+    func:dcs = NIL(Self->:self, VtSequence->:q, fixed uint8[]:text) never fails;
+    func:apc = NIL(Self->:self, fixed uint8[]:text) never fails;                         // only those that begin with G
+};
+
+#[derive(Copy)]
+enum:VtState = { Ground; Escape; EscapeMiddle; Entry; Params; Middle; Ignore; Text; Nothing; };      // Entry to Ignore are for CSI and DCS; Text is a string, and Nothing one that nobody wants
+#[derive(Copy)]
+enum:VtString = { Osc; Dcs; Apc; };
+pub struct:VtParser = {
+    VtState:state;
+    VtString:kind;
+    bool:dcs;                                   // what has parameters is a DCS
+    bool:ends;                                  // an ESC in a string: is it ST?
+    bool:over;                                  // the string is too long
+    bool:full;                                  // there are as many parameters as there can be
+    VtSequence:q;
+    List<uint8>:text;
+    // A character of which there's only a part: how many bytes are missing, its bits so far, and between which values the next byte has to be
+    int64:missing; uint32:bits; uint8:least; uint8:most;
+};
+pub fixed VtSequence:NO_SEQUENCE = VtSequence{ mark: 0u8, middle: 0u8, second: 0u8, last: 0u8, count: 0i64, values: [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64], parts: 0u64, given: 0u64 };
+pub func:vt_parser = VtParser() never fails {
+    pass VtParser{ state: VtState.Ground, kind: VtString.Osc, dcs: false, ends: false, over: false, full: false, q: NO_SEQUENCE, text: raw list_init::<uint8>(256i64), missing: 0i64, bits: 0u32, least: 128u8, most: 191u8 };
+};
+// The parameter `i`, or `usual` where there is none
+pub func:param = int64(VtSequence->:q, int64:i, int64:usual) never fails { pass is ((i < q.count) && (i >= 0i64) && (((q.given >> (i =>! uint64)) & 1u64) != 0u64)) : q.values[i] : usual; };
+// For how often something is done: none and 0 are once
+pub func:times = int64(VtSequence->:q, int64:i) never fails { int64:n = raw param(q, i, 1i64); pass is (n < 1i64) : 1i64 : n; };
+pub func:is_part = bool(VtSequence->:q, int64:i) never fails { pass (i >= 0i64) && (i < q.count) && (((q.parts >> (i =>! uint64)) & 1u64) != 0u64); };
+
+fixed uint64:ONES = 101010101010101hexu64;
+fixed uint64:HIGHS = 101010101010101hexu64 << 7u64;
+func:eight = uint64(fixed uint8[]:b, int64:at) never fails {
+    fixed uint8[]:p = b[at...(at +% 8i64)];
+    pass (p[0i64] => uint64) | ((p[1i64] => uint64) << 8u64) | ((p[2i64] => uint64) << 16u64) | ((p[3i64] => uint64) << 24u64) | ((p[4i64] => uint64) << 32u64) | ((p[5i64] => uint64) << 40u64) | ((p[6i64] => uint64) << 48u64) | ((p[7i64] => uint64) << 56u64);
+};
+// How many bytes stand in front of the first one with its highest bit set. Sums and differences carry only to what is behind it
+func:bytes_before = int64(uint64:highs) pure never fails { uint64:low = (highs & (0u64 -% highs)) >> 7u64; pass ((((low -% 1u64) & ONES) *% ONES) >> 56u64) =>! int64; };
+// Where a row of printable ASCII ends that begins at `from`, eight bytes at a time: none has its highest bit, none is below 0x20, and none is 0x7F
+func:end_of_ascii = int64(fixed uint8[]:b, int64:from) never fails {
+    int64:i = from;
+    while (b.len -% i >= 8i64) decreases (b.len - i) {
+        uint64:w = raw eight(b, i);
+        uint64:no = (w | (w -% (ONES *% 32u64)) | (w +% ONES)) & HIGHS;
+        if (no != 0u64) { pass i +% (raw bytes_before(no)); }
+        i = i +% 8i64;
+    }
+    while (i < b.len) decreases (b.len - i) { if ((b[i] < 32u8) || (b[i] > 126u8)) { break; } i = i +% 1i64; }
+    pass i;
+};
+// Where a part of a string ends: at a control
+func:end_of_text = int64(fixed uint8[]:b, int64:from) never fails {
+    int64:i = from;
+    while (b.len -% i >= 8i64) decreases (b.len - i) {
+        uint64:w = raw eight(b, i);
+        // A byte below 0x20 borrows, and has no highest bit of its own
+        uint64:no = (w -% (ONES *% 32u64)) & ~w & HIGHS;
+        if (no != 0u64) { pass i +% (raw bytes_before(no)); }
+        i = i +% 8i64;
+    }
+    while (i < b.len) decreases (b.len - i) { if (b[i] < 32u8) { break; } i = i +% 1i64; }
+    pass i;
+};
+
+// A byte from 0x80 on where there's text. Whether it was used: where a character breaks off, this byte begins something again
+func:take_high<S: VtSink> = bool(VtParser->:p, S->:s, uint8:c) never fails {
+    if (p.missing > 0i64) {
+        if ((c < p.least) || (c > p.most)) { p.missing = 0i64; drop s.scalar(65533u32); pass false; }
+        p.bits = (p.bits << 6u32) | ((c => uint32) & 63u32);
+        p.least = 128u8;
+        p.most = 191u8;
+        p.missing = p.missing - 1i64;
+        if (p.missing == 0i64) { if (p.bits >= 160u32) { drop s.scalar(p.bits); } }
+        pass true;
+    }
+    if ((c < 194u8) || (c > 244u8)) { drop s.scalar(65533u32); pass true; }
+    p.least = 128u8;
+    p.most = 191u8;
+    if (c < 224u8) { p.missing = 1i64; p.bits = (c => uint32) & 31u32; }
+    else if (c < 240u8) {
+        p.missing = 2i64;
+        p.bits = (c => uint32) & 15u32;
+        // No longer than it has to be, and no surrogate
+        if (c == 224u8) { p.least = 160u8; }
+        if (c == 237u8) { p.most = 159u8; }
+    }
+    else {
+        p.missing = 3i64;
+        p.bits = (c => uint32) & 7u32;
+        if (c == 240u8) { p.least = 144u8; }
+        if (c == 244u8) { p.most = 143u8; }
+    }
+    pass true;
+};
+func:begin_sequence = NIL(VtParser->:p, VtState:state, bool:dcs) never fails {
+    p.state = state;
+    p.dcs = dcs;
+    p.full = false;
+    p.q.mark = 0u8; p.q.middle = 0u8; p.q.second = 0u8; p.q.last = 0u8;
+    p.q.count = 0i64; p.q.parts = 0u64; p.q.given = 0u64;
+    pass NIL;
+};
+func:begin_string = NIL(VtParser->:p, VtString:kind) never fails {
+    p.state = VtState.Text;
+    p.kind = kind;
+    p.ends = false;
+    p.over = false;
+    drop list_clear(@p.text);
+    pass NIL;
+};
+// 0x30 to 0x3B: digits, and what is between two numbers
+func:take_param = NIL(VtParser->:p, uint8:c) never fails {
+    if (p.q.count == 0i64) { p.q.count = 1i64; p.q.values[0i64] = 0i64; }
+    if (c < 58u8) {
+        if (p.full) { pass NIL; }
+        int64:i = p.q.count - 1i64;
+        int64:v = (p.q.values[i] * 10i64) + ((c => int64) - 48i64);
+        p.q.values[i] = is (v > MOST_PARAM) : MOST_PARAM : v;
+        p.q.given = p.q.given | (1u64 << (i =>! uint64));
+        pass NIL;
+    }
+    if (p.q.count >= MOST_PARAMS) { p.full = true; pass NIL; }
+    if (c == 58u8) { p.q.parts = p.q.parts | (1u64 << (p.q.count =>! uint64)); }
+    p.q.values[p.q.count] = 0i64;
+    p.q.count = p.q.count + 1i64;
+    pass NIL;
+};
+// As many of them as there are. Where the next byte is
+func:take_params = int64(VtParser->:p, fixed uint8[]:b, int64:from) never fails {
+    int64:i = from;
+    while (i < b.len) decreases (b.len - i) {
+        uint8:c = b[i];
+        if ((c < 48u8) || (c > 59u8)) { break; }
+        drop take_param(p, c);
+        i = i +% 1i64;
+        if (p.full || (c > 57u8)) { continue; }
+        // The other digits of a number
+        int64:at = p.q.count - 1i64;
+        int64:v = p.q.values[at];
+        while (i < b.len) decreases (b.len - i) { uint8:d = b[i]; if ((d < 48u8) || (d > 57u8)) { break; } v = (v * 10i64) + ((d => int64) - 48i64); if (v > MOST_PARAM) { v = MOST_PARAM; } i = i +% 1i64; }
+        p.q.values[at] = v;
+    }
+    pass i;
+};
+func:take_middle = NIL(VtParser->:p, uint8:c, VtState:next, VtState:otherwise) never fails {
+    if (p.q.middle == 0u8) { p.q.middle = c; p.state = next; }
+    else if (p.q.second == 0u8) { p.q.second = c; p.state = next; }
+    else { p.state = otherwise; }
+    pass NIL;
+};
+// How much of a string is kept
+func:most_of = int64(VtParser->:p) never fails {
+    if ((p.kind == VtString.Osc) && (p.text.count >= 3i64)) { if ((p.text[0i64] == 53u8) && (p.text[1i64] == 50u8) && (p.text[2i64] == 59u8)) { pass MOST_COPY; } }
+    pass MOST_STRING;
+};
+func:keep_text = NIL(VtParser->:p, fixed uint8[]:b) never fails {
+    if (p.over) { pass NIL; }
+    // The first bytes say how long it may be
+    int64:i = 0i64;
+    while ((i < b.len) && (p.text.count < 3i64)) decreases (b.len - i) { drop list_push(@p.text, b[i]); i = i + 1i64; }
+    if (p.text.count + (b.len - i) > (raw most_of(p))) { p.over = true; drop list_clear(@p.text); pass NIL; }
+    while (i < b.len) decreases (b.len - i) { drop list_push(@p.text, b[i]); i = i +% 1i64; }
+    pass NIL;
+};
+func:give_string<S: VtSink> = NIL(VtParser->:p, S->:s, bool:bell) never fails {
+    fixed uint8[]:t = p.text[0i64...p.text.count];
+    pick (p.kind) {
+        (VtString.Osc) { drop s.osc(t, bell); },
+        (VtString.Dcs) { drop s.dcs(@p.q, t); },
+        (VtString.Apc) { drop s.apc(t); }
+    }
+    pass NIL;
+};
+func:end_string<S: VtSink> = NIL(VtParser->:p, S->:s, bool:bell) never fails {
+    p.state = VtState.Ground;
+    if (p.over) { pass NIL; }
+    drop give_string(p, s, bell);
+    // A clipboard isn't kept longer than it's needed
+    if (p.text.count > MOST_STRING) { p.text = raw list_init::<uint8>(256i64); }
+    pass NIL;
+};
+// A control in a string. Whether it was used
+func:control_in_text<S: VtSink> = bool(VtParser->:p, S->:s, uint8:c) never fails {
+    bool:wanted = p.state == VtState.Text;
+    if (c == 27u8) { p.ends = true; pass true; }
+    if ((c == 24u8) || (c == 26u8)) { p.state = VtState.Ground; pass true; }
+    if (wanted && (c == 7u8) && (p.kind == VtString.Osc)) { drop end_string(p, s, true); pass true; }
+    // Whatever else is a part of a DCS, and of nothing else
+    if (wanted && (p.kind == VtString.Dcs)) { uint8[1]:one = [c]; drop keep_text(p, one[0i64...1i64]); }
+    pass true;
+};
+// A byte behind ESC
+func:take_escape<S: VtSink> = NIL(VtParser->:p, S->:s, uint8:c) never fails {
+    if (c < 48u8) { drop take_middle(p, c, VtState.EscapeMiddle, VtState.EscapeMiddle); pass NIL; }
+    if (p.state == VtState.Escape) {
+        if (c == 91u8) { drop begin_sequence(p, VtState.Entry, false); pass NIL; }
+        if (c == 80u8) { drop begin_sequence(p, VtState.Entry, true); pass NIL; }
+        if (c == 93u8) { drop begin_string(p, VtString.Osc); pass NIL; }
+        if (c == 95u8) { drop begin_string(p, VtString.Apc); pass NIL; }
+        if ((c == 88u8) || (c == 94u8)) { p.state = VtState.Nothing; p.ends = false; pass NIL; }
+    }
+    p.state = VtState.Ground;
+    p.q.last = c;
+    drop s.escape(@p.q);
+    pass NIL;
+};
+// A byte from 0x20 to 0x7E in a CSI or a DCS
+func:take_sequence<S: VtSink> = NIL(VtParser->:p, S->:s, uint8:c) never fails {
+    if (c >= 64u8) {
+        bool:good = p.state != VtState.Ignore;
+        p.q.last = c;
+        if (p.dcs) { if (good) { drop begin_string(p, VtString.Dcs); } else { p.state = VtState.Nothing; p.ends = false; } pass NIL; }
+        p.state = VtState.Ground;
+        if (good) { drop s.csi(@p.q); }
+        pass NIL;
+    }
+    if (p.state == VtState.Ignore) { pass NIL; }
+    if (c < 48u8) { drop take_middle(p, c, VtState.Middle, VtState.Ignore); pass NIL; }
+    if (p.state == VtState.Middle) { p.state = VtState.Ignore; pass NIL; }
+    if (c >= 60u8) { if (p.state == VtState.Entry) { p.q.mark = c; p.state = VtState.Params; } else { p.state = VtState.Ignore; } pass NIL; }
+    p.state = VtState.Params;
+    drop take_param(p, c);
+    pass NIL;
+};
+
+pub func:vt_feed<S: VtSink> = NIL(VtParser->:p, S->:s, fixed uint8[]:b) never fails {
+    int64:i = 0i64;
+    // Two turns for a byte at most: one that breaks something off is looked at again
+    bool:again = false;
+    while (i < b.len) decreases ((2i64 * (b.len - i)) + (is (again) : 0i64 : 1i64)) {
+        uint8:c = b[i];
+        if ((p.state == VtState.Text) || (p.state == VtState.Nothing)) {
+            if (p.ends) {
+                p.ends = false;
+                if (c == 92u8) { if (p.state == VtState.Text) { drop end_string(p, s, false); } else { p.state = VtState.Ground; } i = i + 1i64; again = false; continue; }
+                // No: something else begins here, and the string was nothing
+                drop begin_sequence(p, VtState.Escape, false);
+            }
+            else if (c < 32u8) { discard(raw control_in_text(p, s, c)); i = i + 1i64; again = false; continue; }
+            else {
+                int64:stop = raw end_of_text(b, i);
+                if (p.state == VtState.Text) {
+                    // An APC that isn't a picture is nothing
+                    if ((p.kind == VtString.Apc) && (p.text.count == 0i64) && (c != 71u8) && !p.over) { p.state = VtState.Nothing; }
+                    else { drop keep_text(p, b[i...stop]); }
+                }
+                i = stop;
+                again = false;
+                continue;
+            }
+        }
+        if (p.state == VtState.Ground) {
+            if (c >= 128u8) { if (raw take_high(p, s, c)) { i = i +% 1i64; again = false; } else { again = true; } continue; }
+            if (p.missing > 0i64) { p.missing = 0i64; drop s.scalar(65533u32); }
+            if ((c >= 32u8) && (c < 127u8)) {
+                int64:stop = raw end_of_ascii(b, i);
+                drop s.ascii(b[i...stop]);
+                i = stop;
+                again = false;
+                continue;
+            }
+        }
+        else if ((c >= 48u8) && (c < 60u8) && ((p.state == VtState.Entry) || (p.state == VtState.Params))) { p.state = VtState.Params; i = raw take_params(p, b, i); again = false; continue; }
+        // A byte from 0x80 on has no place in a sequence, and is text again
+        if (c >= 128u8) { p.state = VtState.Ground; again = true; continue; }
+        i = i + 1i64;
+        again = false;
+        if (c == 27u8) {
+            // Nearly all of them are CSI
+            bool:csi = false;
+            if (i < b.len) { csi = b[i] == 91u8; }
+            drop begin_sequence(p, is (csi) : VtState.Entry : VtState.Escape, false);
+            if (csi) { i = i + 1i64; }
+            continue;
+        }
+        if ((c == 24u8) || (c == 26u8)) { p.state = VtState.Ground; continue; }
+        // In a DCS that hasn't begun yet controls are nothing, and everywhere else they're done at once
+        if (c < 32u8) { if (!(p.dcs && (p.state != VtState.Ground) && (p.state != VtState.Escape) && (p.state != VtState.EscapeMiddle))) { drop s.control(c); } continue; }
+        if (c == 127u8) { continue; }
+        if ((p.state == VtState.Escape) || (p.state == VtState.EscapeMiddle)) { drop take_escape(p, s, c); } else { drop take_sequence(p, s, c); }
+    }
+    pass NIL;
+};

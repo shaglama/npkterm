@@ -1,0 +1,111 @@
+# The words of npkterm in ru. What the toolkit has already isn't here
+msgid ""
+msgstr ""
+"Project-Id-Version: npkterm\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+msgid "It has ended with the code"
+msgstr "Завершено с кодом"
+
+msgid "Terminals"
+msgstr "Терминалы"
+
+msgid "the bell has rung"
+msgstr "прозвенел звонок"
+
+msgid "Close this terminal"
+msgstr "Закрыть этот терминал"
+
+msgid "New terminal"
+msgstr "Новый терминал"
+
+msgid "Close this window?"
+msgstr "Закрыть это окно?"
+
+msgid "Close this terminal?"
+msgstr "Закрыть этот терминал?"
+
+msgid "Something still runs in it, and will be ended."
+msgstr "В нём ещё что-то выполняется и будет завершено."
+
+msgid "Preferences"
+msgstr "Параметры"
+
+msgid "Font"
+msgstr "Шрифт"
+
+msgid "Size"
+msgstr "Размер"
+
+msgid "Height of a line"
+msgstr "Высота строки"
+
+msgid "Colours of the window"
+msgstr "Цвета окна"
+
+msgid "Bold text is brighter"
+msgstr "Жирный текст ярче"
+
+msgid "Copy what is selected at once"
+msgstr "Сразу копировать выделенное"
+
+msgid "Ask before several lines are pasted"
+msgstr "Спрашивать перед вставкой нескольких строк"
+
+msgid "Done"
+msgstr "Готово"
+
+msgid "The preferences can't be written."
+msgstr "Не удаётся сохранить параметры."
+
+msgid "Terminal"
+msgstr "Терминал"
+
+msgid "New window"
+msgstr "Новое окно"
+
+msgid "The program npkterm-ptyexec isn't beside this one."
+msgstr "Программы npkterm-ptyexec нет рядом с этой."
+
+msgid "The system gives no pseudoterminal."
+msgstr "Система не предоставляет псевдотерминал."
+
+msgid "Its arguments and variables are longer than the system allows."
+msgstr "Аргументы и переменные длиннее, чем допускает система."
+
+msgid "It isn't there, or it can't be run."
+msgstr "Её нет, или её нельзя запустить."
+
+msgid "The program can't be started."
+msgstr "Не удаётся запустить программу."
+
+msgid "Searching"
+msgstr "Идёт поиск"
+
+msgid "Open link"
+msgstr "Открыть ссылку"
+
+msgid "Copy link address"
+msgstr "Копировать адрес ссылки"
+
+msgid "Go to this place"
+msgstr "Перейти к этому месту"
+
+msgid "Copy the last output"
+msgstr "Копировать последний вывод"
+
+msgid "Forget what is out of sight"
+msgstr "Забыть то, чего уже не видно"
+
+msgid "Paste several lines?"
+msgstr "Вставить несколько строк?"
+
+msgid "The program may run each line as soon as it gets it. There is %d line:"
+msgid_plural "The program may run each line as soon as it gets it. There are %d lines:"
+msgstr[0] "Программа может выполнить каждую строку сразу, как только её получит. Здесь %d строка:"
+msgstr[1] "Программа может выполнить каждую строку сразу, как только её получит. Здесь %d строки:"
+msgstr[2] "Программа может выполнить каждую строку сразу, как только её получит. Здесь %d строк:"

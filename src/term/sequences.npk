@@ -1,0 +1,305 @@
+mod:sequences;
+
+// What the sequences mean: ESC and a letter, CSI, and the modes. What isn't here is read and does nothing.
+use "../../../npkgui/src/text/segmenter.npk".{NO_GRAPHEME};
+use "../contracts/term_types.npk".*;
+use "../parser/vt_parser.npk".*;
+use "../protocols/term_pictures.npk".*;
+use "./answers.npk".*;
+use "./edit.npk".*;
+use "./looks.npk".*;
+use "./page.npk".*;
+use "./print.npk".*;
+use "./term_state.npk".*;
+use "./cold_lines.npk".*;
+
+// --- Controls
+pub func:do_control = NIL(Terminal->:t, uint8:c) never fails {
+    pick (c) {
+        (7u8) { if (t.now_us - t.bell_at >= 100000i64) { t.bell_at = t.now_us; drop tell(t, TermEventKind.Bell, string_bytes(""), 0i64, 0i64); } },
+        (8u8) { drop go_across(t, -1i64); },
+        (9u8) { drop go_to_tab(t, 1i64); },
+        (10u8, 11u8, 12u8) { drop new_line(t); },
+        (13u8) { drop go_to(t, 0i64, t.at.y); },
+        (14u8) { t.at.shift = 1i64; },
+        (15u8) { t.at.shift = 0i64; },
+        (*) { pass NIL; }
+    }
+    pass NIL;
+};
+func:new_line = NIL(Terminal->:t) never fails {
+    drop end_row(t, t.at.y);
+    drop line_down(t);
+    drop moved(t);
+    if (raw has_mode(t, MODE_NEWLINE)) { t.at.x = 0i64; }
+    pass NIL;
+};
+
+// --- The two screens
+pub func:clear_other = NIL(Terminal->:t) never fails {
+    int64:y = 0i64;
+    while (y < t.high) decreases (t.high - y) { drop clear_row(@t.other, raw screen_row(@t.other, y), raw eraser(t), raw next_stamp(t)); y = y + 1i64; }
+    drop clear_placed(@t.pictures, !t.alternate);
+    pass NIL;
+};
+func:use_screen = NIL(Terminal->:t, bool:other) never fails {
+    if (t.alternate == other) { pass NIL; }
+    drop let_go_of_last(t);
+    t.alternate = other;
+    t.chosen.some = false;
+    t.view = NOWHERE;
+    int64:top = t.top; int64:bottom = t.bottom;
+    t.top = t.top_other; t.bottom = t.bottom_other;
+    t.top_other = top; t.bottom_other = bottom;
+    drop swap_pictures(@t.pictures);
+    // Every row may look different from what was there
+    t.colors_stamp = t.colors_stamp + 1i64;
+    // What a program has wanted of the keyboard ends with its screen
+    if (!other) { t.keys_other = NO_KEYS; }
+    pass NIL;
+};
+
+// --- Modes
+func:set_own_mode = NIL(Terminal->:t, int64:n, bool:yes) never fails {
+    int64:flag = raw flag_of_mode(n);
+    if (flag != 0i64) {
+        bool:was = raw has_mode(t, flag);
+        drop set_mode(t, flag, yes);
+        if ((flag == MODE_SYNC) && yes && !was) { t.sync_since = t.now_us; }
+        if ((flag == MODE_RESIZE) && yes) { drop report_resize(t); }
+        if (flag == MODE_REVERSE) { t.colors_stamp = t.colors_stamp + 1i64; }
+        pass NIL;
+    }
+    MouseMode:m = raw mouse_of_mode(n);
+    if (m != MouseMode.Off) { if (yes) { t.mouse = m; } else { t.mouse = MouseMode.Off; } t.mouse_x = -1i64; t.mouse_y = -1i64; pass NIL; }
+    if (n == 6i64) { t.at.origin = yes; drop go_to_place(t, 0i64, 0i64); }
+    else if (n == 47i64) { drop use_screen(t, yes); }
+    else if (n == 1047i64) { if (yes != t.alternate) { drop clear_other(t); } drop use_screen(t, yes); }
+    else if (n == 1048i64) { if (yes) { drop keep_cursor(t); } else { drop recall_cursor(t); } }
+    else if (n == 1049i64) {
+        if (yes) { drop keep_cursor(t); drop use_screen(t, true); drop clear_other(t); } else { drop use_screen(t, false); drop recall_cursor(t); }
+    }
+    pass NIL;
+};
+func:set_modes = NIL(Terminal->:t, VtSequence->:q, bool:yes) never fails {
+    int64:i = 0i64;
+    while (i < q.count) decreases (q.count - i) {
+        int64:n = raw param(q, i, 0i64);
+        if (q.mark == 63u8) { drop set_own_mode(t, n, yes); }
+        else if (n == 4i64) { drop set_mode(t, MODE_INSERT, yes); }
+        else if (n == 20i64) { drop set_mode(t, MODE_NEWLINE, yes); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+func:set_shape = NIL(Terminal->:t, int64:n) never fails {
+    if (n > 6i64) { pass NIL; }
+    t.shape = is (n <= 2i64) : CursorShape.Block : (is (n <= 4i64) : CursorShape.Underline : CursorShape.Bar);
+    drop set_mode(t, MODE_BLINK, (n == 0i64) || ((n & 1i64) == 1i64));
+    pass NIL;
+};
+func:set_margins = NIL(Terminal->:t, VtSequence->:q) never fails {
+    int64:top = raw times(q, 0i64);
+    int64:bottom = raw param(q, 1i64, t.high);
+    if ((bottom == 0i64) || (bottom > t.high)) { bottom = t.high; }
+    if (top >= bottom) { pass NIL; }
+    t.top = top - 1i64;
+    t.bottom = bottom - 1i64;
+    drop go_to_place(t, 0i64, 0i64);
+    pass NIL;
+};
+
+// --- Starting again
+// DECSTR: what a program may have left behind, and no text
+pub func:reset_modes = NIL(Terminal->:t) never fails {
+    drop let_go_of_last(t);
+    t.modes = (t.modes & (MODE_BLINK | MODE_SYNC | MODE_NEWLINE)) | FIRST_MODES;
+    t.at.origin = false;
+    t.top = 0i64; t.bottom = t.high - 1i64;
+    t.at.drawing = 0i64; t.at.shift = 0i64;
+    t.at.link = 0i64;
+    drop plain_look(t);
+    Cursor:k = NEW_CURSOR;
+    if (t.alternate) { t.kept_other = k; t.keys_other = NO_KEYS; } else { t.kept = k; t.keys = NO_KEYS; }
+    pass NIL;
+};
+// RIS: everything, and what has scrolled away stays
+pub func:reset_all = NIL(Terminal->:t) never fails {
+    drop use_screen(t, false);
+    drop reset_modes(t);
+    t.modes = FIRST_MODES;
+    t.mouse = MouseMode.Off;
+    t.shape = CursorShape.Block;
+    t.at = NEW_CURSOR;
+    t.kept = NEW_CURSOR; t.kept_other = NEW_CURSOR;
+    t.top_other = 0i64; t.bottom_other = t.high - 1i64;
+    drop usual_tabs(t, 0i64);
+    drop erase_rows(t, 0i64, t.high);
+    drop clear_other(t);
+    drop forget_pictures(@t.pictures);
+    int64:i = 0i64;
+    while (i < 259i64) decreases (259i64 - i) { t.colors[i] = t.first_colors[i]; i = i + 1i64; }
+    t.colors_stamp = t.colors_stamp + 1i64;
+    drop list_clear(@t.titles);
+    drop list_clear(@t.titles_at);
+    drop moved(t);
+    pass NIL;
+};
+// DECALN: the screen full of E, to adjust a tube with
+func:fill_with_e = NIL(Terminal->:t) never fails {
+    t.top = 0i64; t.bottom = t.high - 1i64;
+    Page->:p = raw page_of(t);
+    TermCell:c = BLANK;
+    c.text = 69u32;
+    int64:y = 0i64;
+    while (y < t.high) decreases (t.high - y) { drop erase(t, y, 0i64, t.cols); drop fill(raw cells_of_screen(p, y), c); drop mark_row(t, raw screen_row(p, y)); y = y + 1i64; }
+    drop go_to(t, 0i64, 0i64);
+    pass NIL;
+};
+
+pub func:do_escape = NIL(Terminal->:t, VtSequence->:q) never fails {
+    if (q.middle != 0u8) {
+        if (q.second != 0u8) { pass NIL; }
+        if ((q.middle == 35u8) && (q.last == 56u8)) { drop fill_with_e(t); pass NIL; }
+        // ( ) * + name G0 to G3, of which only the first two can be used
+        if ((q.middle >= 40u8) && (q.middle <= 43u8)) {
+            int64:bit = 1i64 << ((q.middle => int64) - 40i64);
+            if (q.last == 48u8) { t.at.drawing = t.at.drawing | bit; } else { t.at.drawing = t.at.drawing & ~bit; }
+        }
+        pass NIL;
+    }
+    pick (q.last) {
+        (55u8) { drop keep_cursor(t); },                                // 7
+        (56u8) { drop recall_cursor(t); },                              // 8
+        (61u8) { drop set_mode(t, MODE_KEYPAD, true); },                // =
+        (62u8) { drop set_mode(t, MODE_KEYPAD, false); },               // >
+        (68u8) { drop line_down(t); drop moved(t); },                   // D
+        (69u8) { drop line_down(t); drop go_to(t, 0i64, t.at.y); },     // E
+        (72u8) { t.tabs[t.at.x] = true; },                              // H
+        (77u8) { drop line_up(t); },                                    // M
+        (99u8) { drop reset_all(t); },                                  // c
+        (*) { pass NIL; }
+    }
+    pass NIL;
+};
+
+// --- Kitty's keyboard
+pub func:keys_of = KeyStack->(Terminal->:t) never fails { if (t.alternate) { pass @t.keys_other; } pass @t.keys; };
+pub func:key_flags = int64(Terminal->:t) never fails { KeyStack:k = <-(raw keys_of(t)); pass is (k.count == 0i64) : 0i64 : k.flags[k.count - 1i64]; };
+func:set_keys = NIL(Terminal->:t, VtSequence->:q) never fails {
+    KeyStack->:k = raw keys_of(t);
+    int64:v = (raw param(q, 0i64, 0i64)) & 31i64;
+    if (q.mark == 62u8) {                                               // >
+        if (k.count >= 16i64) { int64:i = 0i64; while (i < 15i64) decreases (15i64 - i) { k.flags[i] = k.flags[i + 1i64]; i = i + 1i64; } k.count = 15i64; }
+        k.flags[k.count] = v;
+        k.count = k.count + 1i64;
+    }
+    else if (q.mark == 60u8) { int64:n = raw times(q, 0i64); k.count = is (n >= k.count) : 0i64 : k.count - n; }
+    else if (q.mark == 61u8) {                                          // =
+        if (k.count == 0i64) { k.flags[0i64] = 0i64; k.count = 1i64; }
+        int64:how = raw param(q, 1i64, 1i64);
+        int64:was = k.flags[k.count - 1i64];
+        k.flags[k.count - 1i64] = is (how == 2i64) : was | v : (is (how == 3i64) : was & ~v : v);
+    }
+    else if (q.mark == 63u8) { drop answer(t, `&{"\x1b[?"}&{raw key_flags(t)}u`); }
+    pass NIL;
+};
+
+// --- Titles on a stack
+func:title_stack = NIL(Terminal->:t, bool:push) never fails {
+    if (push) {
+        if (t.titles_at.count >= MOST_TITLES) { pass NIL; }
+        drop list_push(@t.titles_at, t.titles.count);
+        int64:i = 0i64;
+        while (i < t.title.count) decreases (t.title.count - i) { drop list_push(@t.titles, t.title[i]); i = i + 1i64; }
+        pass NIL;
+    }
+    if (t.titles_at.count == 0i64) { pass NIL; }
+    int64:from = t.titles_at[t.titles_at.count - 1i64];
+    drop list_truncate(@t.titles_at, t.titles_at.count - 1i64);
+    drop list_clear(@t.title);
+    int64:i = from;
+    while (i < t.titles.count) decreases (t.titles.count - i) { drop list_push(@t.title, t.titles[i]); i = i + 1i64; }
+    drop list_truncate(@t.titles, from);
+    drop tell(t, TermEventKind.Title, t.title[0i64...t.title.count], 0i64, 0i64);
+    pass NIL;
+};
+// REP: the last character again, as often as there are cells at most
+pub func:most_repeats = int64(int64:n, int64:cells) pure never fails {
+    int64:most = is (cells < 1i64) : 1i64 : (is (cells > 65536i64) : 65536i64 : cells);
+    pass is (n < 1i64) : 1i64 : (is (n > most) : most : n);
+};
+func:repeat_last = NIL(Terminal->:t, int64:n) never fails {
+    if ((t.last == 0u32) || (t.last_x < 0i64)) { pass NIL; }
+    int64:left = raw most_repeats(n, t.cols * t.high);
+    while (left > 0i64) decreases left { left = left - 1i64; drop write_cell(t, t.last, t.last_wide); }
+    pass NIL;
+};
+func:clear_tabs = NIL(Terminal->:t, int64:how) never fails {
+    if (how == 0i64) { t.tabs[t.at.x] = false; }
+    if (how == 3i64) { int64:i = 0i64; while (i < t.tabs.count) decreases (t.tabs.count - i) { t.tabs[i] = false; i = i + 1i64; } }
+    pass NIL;
+};
+
+pub func:do_csi = NIL(Terminal->:t, VtSequence->:q) never fails {
+    if (q.second != 0u8) { pass NIL; }
+    if (q.middle != 0u8) {
+        if ((q.middle == 32u8) && (q.last == 113u8) && (q.mark == 0u8)) { drop set_shape(t, raw param(q, 0i64, 0i64)); }                            // SP q
+        if ((q.middle == 33u8) && (q.last == 112u8) && (q.mark == 0u8)) { drop reset_modes(t); }                                                     // ! p
+        if ((q.middle == 36u8) && (q.last == 112u8) && ((q.mark == 0u8) || (q.mark == 63u8))) { drop report_mode(t, raw param(q, 0i64, 0i64), q.mark == 63u8); }     // $ p
+        pass NIL;
+    }
+    if (q.mark != 0u8) {
+        bool:own = q.mark == 63u8;
+        if (own && (q.last == 104u8)) { drop set_modes(t, q, true); }                                       // ? h
+        else if (own && (q.last == 108u8)) { drop set_modes(t, q, false); }                                 // ? l
+        else if (own && (q.last == 110u8)) { drop report_state(t, raw param(q, 0i64, 0i64), true); }        // ? n
+        else if (own && (q.last == 74u8)) { drop erase_in_screen(t, raw param(q, 0i64, 0i64)); }            // ? J and ? K: nothing is protected here
+        else if (own && (q.last == 75u8)) { drop erase_in_row(t, raw param(q, 0i64, 0i64)); }
+        else if (q.last == 117u8) { drop set_keys(t, q); }                                                  // u
+        else if ((q.mark == 62u8) && (q.last == 99u8)) { drop report_kind(t, q.mark); }                     // > c
+        else if ((q.mark == 62u8) && (q.last == 113u8) && ((raw param(q, 0i64, 0i64)) == 0i64)) { drop report_version(t); }            // > q
+        pass NIL;
+    }
+    int64:n = raw times(q, 0i64);
+    pick (q.last) {
+        (64u8) { drop insert_cells(t, n); },                                                                // @
+        (65u8) { drop go_up(t, n); },                                                                       // A
+        (66u8) { drop go_deeper(t, n); },
+        (67u8) { drop go_across(t, n); },
+        (68u8) { drop go_across(t, 0i64 - n); },
+        (69u8) { drop go_deeper(t, n); t.at.x = 0i64; },                                                    // E
+        (70u8) { drop go_up(t, n); t.at.x = 0i64; },
+        (71u8, 96u8) { drop go_to(t, n - 1i64, t.at.y); },                                                  // G `
+        (72u8, 102u8) { drop go_to_place(t, (raw times(q, 1i64)) - 1i64, n - 1i64); },                      // H f
+        (73u8) { drop go_to_tab(t, n); },                                                                   // I
+        (74u8) { drop erase_in_screen(t, raw param(q, 0i64, 0i64)); },
+        (75u8) { drop erase_in_row(t, raw param(q, 0i64, 0i64)); },
+        (76u8) { drop insert_rows(t, n, true); },                                                           // L
+        (77u8) { drop insert_rows(t, n, false); },
+        (80u8) { drop take_cells(t, n); },                                                                  // P
+        (83u8) { drop scroll_up(t, n); drop end_row(t, t.bottom - (raw between(n, 0i64, t.bottom - t.top + 1i64))); drop let_go_of_last(t); },               // S
+        (84u8) { if (q.count <= 1i64) { drop turn_region(t, t.top, t.bottom, n, false); drop let_go_of_last(t); } }, // T, and not what highlights with the mouse
+        (88u8) { drop erase(t, t.at.y, t.at.x, raw between(t.at.x + n, 0i64, t.cols)); drop moved(t); },    // X
+        (90u8) { drop go_back_to_tab(t, n); },
+        (97u8) { drop go_across(t, n); },                                                                   // a
+        (98u8) { drop repeat_last(t, raw param(q, 0i64, 1i64)); },
+        (99u8) { if ((raw param(q, 0i64, 0i64)) == 0i64) { drop report_kind(t, 0u8); } },
+        (100u8) { drop go_to_place(t, t.at.x, n - 1i64); },                                                 // d
+        (101u8) { drop go_to(t, t.at.x, t.at.y + n); },
+        (103u8) { drop clear_tabs(t, raw param(q, 0i64, 0i64)); },
+        (104u8) { drop set_modes(t, q, true); },
+        (108u8) { drop set_modes(t, q, false); },
+        (109u8) { drop choose_look(t, q); },
+        (110u8) { drop report_state(t, raw param(q, 0i64, 0i64), false); },
+        (114u8) { drop set_margins(t, q); },
+        (115u8) { if (q.count == 0i64) { drop keep_cursor(t); } },
+        (116u8) {                                                                                           // t
+            int64:what = raw param(q, 0i64, 0i64);
+            if ((what == 22i64) || (what == 23i64)) { if ((raw param(q, 1i64, 0i64)) != 1i64) { drop title_stack(t, what == 22i64); } } else { drop report_size(t, what); }
+        },
+        (117u8) { if (q.count == 0i64) { drop recall_cursor(t); } },
+        (*) { pass NIL; }
+    }
+    pass NIL;
+};

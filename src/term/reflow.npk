@@ -1,0 +1,309 @@
+mod:reflow;
+
+// Another size. On the main screen the lines stay what they are, and only where they are broken into rows is another place: what goes on from row to row is joined, and written anew. The other screen belongs to a program that draws it again itself, and is cut.
+//
+// Whoever stands somewhere in the text stands at the same character afterwards: the cursor, what is chosen, and the first row that somebody sees.
+use "../contracts/term_types.npk".*;
+use "../protocols/term_pictures.npk".{TermPlaced};
+use "./answers.npk".{report_resize};
+use "./cold_lines.npk".*;
+use "./page.npk".*;
+use "./print.npk".*;
+use "./term_state.npk".*;
+use "./words.npk".*;
+
+// A line while it's nowhere: its cells are from `from` to `to` in a list
+#[derive(Copy)]
+struct:LooseLine = { int64:from; int64:to; int64:flags; int64:code; };
+// Somebody who stands in the text, where that `was`: in the line `line` at the cell `cell`, which may be behind its end. And then where that is `now`
+#[derive(Copy)]
+struct:Stander = { Anchor:was; int64:line; int64:cell; int64:row; int64:x; Anchor:now; };
+fixed int64:NO_LINE = -1i64;
+fixed int64:AT_CURSOR = 0i64;
+fixed int64:AT_KEPT = 1i64;
+fixed int64:AT_TOP = 2i64;                      // the first row of the screen
+fixed int64:AT_FROM = 3i64;
+fixed int64:AT_TO = 4i64;
+fixed int64:AT_VIEW = 5i64;
+fixed int64:AT_PICTURES = 6i64;                 // from here on: each place of a picture
+struct:Loose = {
+    List<TermCell>:cells; List<LooseLine>:lines;
+    List<TermCell>:new_cells; List<TermRow>:new_rows;           // the same in rows of the new size; `slot` isn't used
+    List<Stander>:all;
+    int64:last;                                 // the last of the new rows with something in it, or -1
+};
+
+// Where a row that begins at `from` ends. Something wide that has only one cell left goes to the next row
+pub func:end_of_part = int64(fixed TermCell[]:line, int64:from, int64:cols) never fails {
+    int64:to = from + cols;
+    if (to >= line.len) { pass line.len; }
+    if ((cols > 1i64) && ((line[to - 1i64].look & WIDE) != 0u16)) { pass to - 1i64; }
+    pass to;
+};
+// A line without the paper behind its last character that would only fill rows of its own
+pub func:worth = int64(fixed TermCell[]:line, int64:flags, int64:cols) never fails {
+    int64:n = line.len;
+    if ((n <= cols) || ((flags & LINE_KEEPS_PAPER) != 0i64)) { pass n; }
+    while (n > 0i64) decreases n {
+        TermCell:c = line[n - 1i64];
+        if ((c.text != 32u32) || ((c.look & ~KINDS) != 0u16) || (c.extra != 0u16)) { break; }
+        n = n - 1i64;
+    }
+    if (n == line.len) { pass n; }
+    int64:from = 0i64;
+    while (from + cols < n) decreases (n - from) { from = raw end_of_part(line, from, cols); }
+    pass is (from + cols < line.len) : from + cols : line.len;
+};
+func:rows_of = int64(fixed TermCell[]:all, int64:flags, int64:cols) never fails {
+    fixed TermCell[]:line = all[0i64...raw worth(all, flags, cols)];
+    int64:n = 1i64;
+    int64:from = raw end_of_part(line, 0i64, cols);
+    while (from < line.len) decreases (line.len - from) { from = raw end_of_part(line, from, cols); n = n + 1i64; }
+    pass n;
+};
+func:add_cells = NIL(List<TermCell>->:l, fixed TermCell[]:cells) never fails { int64:i = 0i64; while (i < cells.len) decreases (cells.len - i) { drop list_push(l, cells[i]); i = i +% 1i64; } pass NIL; };
+
+func:stand_at = NIL(Loose->:o, Anchor:a) never fails { drop list_push(@o.all, Stander{ was: a, line: NO_LINE, cell: 0i64, row: -1i64, x: 0i64, now: NOWHERE }); pass NIL; };
+
+// --- Out of rows
+// Everything of the main screen that is still cells, as lines. The first one may have begun where it's out of sight for long
+func:loosen = NIL(Terminal->:t, Loose->:o) never fails {
+    Anchor:cursor = o.all[AT_CURSOR].was;
+    Page->:p = @t.main;
+    bool:goes_on = t.cold.unfinished;
+    if (goes_on) {
+        int64:line = t.cold.first + t.cold.lines;
+        drop fill_gap(@t.cold, p.cells[p.rows[raw place_in_ring(p, 0i64)].slot]);
+        TermRow:r = raw take_unfinished(@t.cold, @o.cells);
+        drop list_push(@o.lines, LooseLine{ from: 0i64, to: o.cells.count, flags: r.flags & ROW_MARKS, code: r.code });
+        int64:i = 0i64;
+        while (i < o.all.count) decreases (o.all.count - i) { if (o.all[i].was.cold && (o.all[i].was.line == line)) { o.all[i].line = 0i64; o.all[i].cell = o.all[i].was.cell; } i = i + 1i64; }
+    }
+    int64:k = 0i64;
+    while (k < p.count) decreases (p.count - k) {
+        int64:row = raw place_in_ring(p, k);
+        TermRow:r = p.rows[row];
+        int64:n = raw share_of_row(p, k, goes_on);
+        fixed TermCell[]:cells = raw cells_in(p, row);
+        // What somebody has written as far as the cursor are spaces, and those a shell counts, too
+        if (((r.flags & ROW_GOES_ON) == 0i64) && (n > 0i64) && !cursor.cold && (cursor.line == p.passed + k) && (cursor.cell > n)) { n = is (cursor.cell > cells.len) : cells.len : cursor.cell; }
+        if (!goes_on) { drop list_push(@o.lines, LooseLine{ from: o.cells.count, to: o.cells.count, flags: 0i64, code: 0i64 }); }
+        int64:l = o.lines.count - 1i64;
+        int64:before = o.lines[l].to - o.lines[l].from;
+        int64:i = 0i64;
+        while (i < o.all.count) decreases (o.all.count - i) {
+            if (!o.all[i].was.cold && (o.all[i].was.line == p.passed + k)) { o.all[i].line = l; int64:last = is (i == AT_TO) : n - 1i64 : n; o.all[i].cell = before + (is (((r.flags & ROW_GOES_ON) != 0i64) && (o.all[i].was.cell > last)) : last : o.all[i].was.cell); }
+            i = i + 1i64;
+        }
+        drop add_cells(@o.cells, cells[0i64...n]);
+        o.lines[l].to = o.cells.count;
+        o.lines[l].flags = o.lines[l].flags | (r.flags & ROW_MARKS);
+        if (goes_on && ((r.flags & ROW_GOES_ON) == 0i64) && (raw is_paper(cells[0i64...n]))) { o.lines[l].flags = o.lines[l].flags | LINE_KEEPS_PAPER; }
+        if ((r.flags & ROW_HAS_CODE) != 0i64) { o.lines[l].code = r.code; }
+        goes_on = (r.flags & ROW_GOES_ON) != 0i64;
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+
+// --- Into rows
+// One line in rows of `cols` cells, behind those that are there. `mine`: the number that standers know it by
+func:write_line = NIL(Loose->:o, fixed TermCell[]:line, int64:flags, int64:code, int64:mine, int64:cols) never fails {
+    int64:n = raw worth(line, flags, cols);
+    int64:first = o.new_rows.count;
+    int64:from = 0i64;
+    bool:more = true;
+    while (more) decreases ((n - from) + (is (more) : 1i64 : 0i64)) {
+        int64:to = raw end_of_part(line[0i64...n], from, cols);
+        int64:row = o.new_rows.count;
+        int64:i = 0i64;
+        while (i < o.all.count) decreases (o.all.count - i) {
+            Stander:s = o.all[i];
+            if ((s.line == mine) && (s.cell >= from) && ((s.cell < to) || (to == n))) { o.all[i].row = row; o.all[i].x = s.cell - from; }
+            i = i + 1i64;
+        }
+        i = from;
+        while (i < to) decreases (to - i) { drop list_push(@o.new_cells, line[i]); i = i +% 1i64; }
+        more = to < n;
+        int64:x = to - from;
+        while (x < cols) decreases (cols - x) { TermCell:b = BLANK; if (more) { b.look = SPACER; b.paper = line[to].paper; } drop list_push(@o.new_cells, b); x = x +% 1i64; }
+        if (cols == 1i64) { int64:c = o.new_cells.count - 1i64; o.new_cells[c].look = o.new_cells[c].look & ~(WIDE | SPACER); }
+        int64:own = is (row == first) : flags & (ROW_MARKS & ~LINE_KEEPS_PAPER) : 0i64;
+        drop list_push(@o.new_rows, TermRow{ slot: 0i64, stamp: 0i64, flags: own | (is (more) : ROW_GOES_ON : 0i64), code: is (row == first) : code : 0i64, used: 0i64 });
+        if (to > from) { o.last = row; }
+        from = to;
+    }
+    pass NIL;
+};
+// The main screen in another size
+func:reflow_main = NIL(Terminal->:t, int64:cols, int64:high) never fails {
+    Page->:p = @t.main;
+    Cursor:c = is (t.alternate) : t.kept : t.at;
+    int64:top = p.passed + (p.count - p.high);
+    Loose:o = Loose{ cells: raw list_init::<TermCell>(p.count * 32i64), lines: raw list_init::<LooseLine>(p.count), new_cells: raw list_init::<TermCell>(p.count * 32i64), new_rows: raw list_init::<TermRow>(p.count), all: raw list_init::<Stander>(AT_PICTURES), last: -1i64 };
+    drop stand_at(@o, Anchor{ cold: false, line: top + c.y, cell: c.x + (is (c.waits) : 1i64 : 0i64) });
+    drop stand_at(@o, Anchor{ cold: false, line: top + t.kept.y, cell: t.kept.x });
+    drop stand_at(@o, Anchor{ cold: false, line: top, cell: 0i64 });
+    bool:chosen = !t.alternate && t.chosen.some;
+    // Where nothing of a row is chosen but the newline above it, it ends in front of the first cell
+    bool:in_front = chosen && (t.chosen.to.cell < 0i64);
+    Anchor:end_of_chosen = t.chosen.to;
+    if (in_front) { end_of_chosen.cell = 0i64; }
+    drop stand_at(@o, is (chosen) : t.chosen.from : NOWHERE);
+    drop stand_at(@o, is (chosen) : end_of_chosen : NOWHERE);
+    drop stand_at(@o, is (t.alternate) : NOWHERE : t.view);
+    List<TermPlaced>->:placed = is (t.alternate) : @t.pictures.placed_other : @t.pictures.placed;
+    int64:i = 0i64;
+    while (i < placed.count) decreases (placed.count - i) { drop stand_at(@o, Anchor{ cold: false, line: (<-placed)[i].line, cell: 0i64 }); i = i + 1i64; }
+    drop loosen(t, @o);
+    // What is below the cursor and has nothing in it isn't taken along
+    int64:used = o.lines.count;
+    while (used > o.all[AT_CURSOR].line + 1i64) decreases used { if (o.lines[used - 1i64].to > o.lines[used - 1i64].from) { break; } used = used - 1i64; }
+    bool:space = used < o.lines.count;
+    int64:need = 0i64;
+    i = 0i64;
+    while (i < used) decreases (used - i) { need = need + (raw rows_of(o.cells[o.lines[i].from...o.lines[i].to], o.lines[i].flags, cols)); i = i + 1i64; }
+    // Where the text went down to the last row it still does, and so lines come back that were out of sight for long
+    List<TermCell>:back = raw list_init::<TermCell>(0i64);
+    List<LooseLine>:backs = raw list_init::<LooseLine>(0i64);
+    while (!space && (need < high) && (t.cold.lines > 0i64)) decreases t.cold.lines {
+        int64:from = back.count;
+        int64:line = (t.cold.first + t.cold.lines) - 1i64;
+        TermRow:r = raw take_back(@t.cold, @t.words, @back);
+        drop list_push(@backs, LooseLine{ from: from, to: back.count, flags: r.flags, code: r.code });
+        need = need + (raw rows_of(back[from...back.count], r.flags, cols));
+        i = 0i64;
+        // Their numbers are below all the others
+        while (i < o.all.count) decreases (o.all.count - i) { if (o.all[i].was.cold && (o.all[i].was.line == line)) { o.all[i].line = -1i64 - backs.count; o.all[i].cell = o.all[i].was.cell; } i = i + 1i64; }
+    }
+    i = backs.count;
+    while (i > 0i64) decreases i { i = i - 1i64; LooseLine:l = backs[i]; drop write_line(@o, back[l.from...l.to], l.flags, l.code, -2i64 - i, cols); }
+    i = 0i64;
+    while (i < used) decreases (used - i) { LooseLine:l = o.lines[i]; drop write_line(@o, o.cells[l.from...l.to], l.flags, l.code, i, cols); i = i + 1i64; }
+    // And who stands in a row below all that stands there again
+    i = 0i64;
+    while (i < o.all.count) decreases (o.all.count - i) { Stander:s = o.all[i]; if (s.line >= used) { o.all[i].row = o.new_rows.count + (s.line - used); o.all[i].x = s.cell; } i = i + 1i64; }
+
+    // Which of them is the first on the screen
+    Stander:at = o.all[AT_CURSOR];
+    int64:last = is (o.last > at.row) : o.last : at.row;
+    int64:first = is (last + 1i64 > high) : last + 1i64 - high : 0i64;
+    if (space && (last - o.all[AT_TOP].row < high) && (o.all[AT_TOP].row >= 0i64)) { first = o.all[AT_TOP].row; }
+    if (first > at.row) { first = at.row; }
+    int64:all = first + high;
+    while (o.new_rows.count < all) decreases (all - o.new_rows.count) {
+        drop list_push(@o.new_rows, TermRow{ slot: 0i64, stamp: 0i64, flags: 0i64, code: 0i64, used: 0i64 });
+        int64:x = 0i64;
+        while (x < cols) decreases (cols - x) { drop list_push(@o.new_cells, BLANK); x = x +% 1i64; }
+    }
+    int64:above = raw rows_above(cols, t.limits.hot_rows);
+    int64:cold = is (first > above) : first - above : 0i64;
+    Page:n = raw new_page(cols, high, above, 0i64);
+    n.passed = p.passed + p.count;
+    n.count = all - cold;
+    // The oldest ones are out of sight for long from now on
+    i = 0i64;
+    while (i < o.all.count) decreases (o.all.count - i) {
+        Stander:s = o.all[i];
+        if (s.row >= all) { s.row = all - 1i64; }
+        if (s.row >= cold) { o.all[i].now = Anchor{ cold: false, line: n.passed + (s.row - cold), cell: is (s.x < cols) : s.x : (is (i == AT_FROM) : cols : cols - 1i64) }; }       // who begins behind a full row begins with its newline
+        else if ((s.line == NO_LINE) && o.all[i].was.cold) { o.all[i].now = o.all[i].was; }
+        i = i + 1i64;
+    }
+    int64:r = 0i64;
+    while (r < cold) decreases (cold - r) {
+        fixed TermCell[]:cells = o.new_cells[r * cols...(r + 1i64) * cols];
+        int64:m = raw length_of_row(cells, o.new_rows[r].flags);
+        if ((m > 1i64) && (m == cols)) { if (raw is_filler(cells, m - 1i64)) { m = m - 1i64; } }
+        int64:line = t.cold.first + t.cold.lines;
+        int64:before = is (t.cold.unfinished) : t.cold.line.count : 0i64;
+        i = 0i64;
+        while (i < o.all.count) decreases (o.all.count - i) { if (o.all[i].row == r) { o.all[i].now = Anchor{ cold: true, line: line, cell: before + o.all[i].x }; } i = i + 1i64; }
+        drop add_row(@t.cold, cells, m, o.new_rows[r].flags, o.new_rows[r].code, @t.words);
+        r = r + 1i64;
+    }
+    drop list_clear(@n.cells);
+    i = cold * cols;
+    while (i < all * cols) decreases ((all * cols) - i) { drop list_push(@n.cells, o.new_cells[i]); i = i +% 1i64; }
+    r = cold;
+    while (r < all) decreases (all - r) {
+        n.rows[r - cold].flags = o.new_rows[r].flags;
+        n.rows[r - cold].code = o.new_rows[r].code;
+        n.rows[r - cold].stamp = raw next_stamp(t);
+        n.rows[r - cold].used = cols;
+        r = r + 1i64;
+    }
+    t.main = move(n);
+    // Pictures whose first row isn't one of these any more are gone
+    int64:kept = 0i64;
+    int64:q = 0i64;
+    while (q < placed.count) decreases (placed.count - q) {
+        TermPlaced:g = (<-placed)[q];
+        Anchor:a = o.all[AT_PICTURES + q].now;
+        g.line = a.line;
+        if (!a.cold) { (<-placed)[kept] = g; kept = kept + 1i64; }
+        q = q + 1i64;
+    }
+    drop list_truncate(placed, kept);
+    t.pictures.stamp = t.pictures.stamp + 1i64;
+
+    // Everybody is where they were
+    c.y = raw between(at.row - first, 0i64, high - 1i64);
+    c.waits = c.waits && (at.x >= cols);
+    c.x = raw between(at.x, 0i64, cols - 1i64);
+    if (at.x >= cols) { if (o.lines[at.line].to - o.lines[at.line].from == at.cell) { c.waits = at.cell > 0i64; } }
+    Stander:k = o.all[AT_KEPT];
+    t.kept.y = raw between(k.row - first, 0i64, high - 1i64);
+    t.kept.x = raw between(k.x, 0i64, cols - 1i64);
+    if (t.alternate) { t.kept = c; } else {
+        t.at = c;
+        t.view = is (!o.all[AT_VIEW].now.cold && (o.all[AT_VIEW].now.line >= t.main.passed + (t.main.count - high))) : NOWHERE : o.all[AT_VIEW].now;
+        if (t.chosen.some) { t.chosen.from = o.all[AT_FROM].now; t.chosen.to = o.all[AT_TO].now; if (in_front) { t.chosen.to.cell = t.chosen.to.cell - 1i64; } t.chosen.some = (t.chosen.from.line >= 0i64) && (t.chosen.to.line >= 0i64); }
+    }
+    pass NIL;
+};
+// The other screen in another size: where the cursor would be below it, its first rows go
+func:cut_other = NIL(Terminal->:t, int64:cols, int64:high) never fails {
+    int64:y = is (t.alternate) : t.at.y : t.kept_other.y;
+    int64:gone = is (y >= high) : y + 1i64 - high : 0i64;
+    Page:n = raw new_page(cols, high, 0i64, raw next_stamp(t));
+    int64:both = is (cols < t.cols) : cols : t.cols;
+    int64:r = 0i64;
+    while ((r < high) && (r + gone < t.high)) decreases (high - r) {
+        fixed TermCell[]:from = raw cells_of_screen(@t.other, r + gone);
+        TermCell[]:to = raw cells_of_screen(@n, r);
+        int64:x = 0i64;
+        while (x < both) decreases (both - x) { to[x] = from[x]; x = x +% 1i64; }
+        if ((to[cols - 1i64].look & WIDE) != 0u16) { to[cols - 1i64] = BLANK; }
+        r = r + 1i64;
+    }
+    n.passed = t.other.passed + t.other.count;
+    List<TermPlaced>->:placed = is (t.alternate) : @t.pictures.placed : @t.pictures.placed_other;
+    int64:q = 0i64;
+    while (q < placed.count) decreases (placed.count - q) { (<-placed)[q].line = ((<-placed)[q].line - (t.other.passed + gone)) + n.passed; q = q + 1i64; }
+    t.other = move(n);
+    if (t.alternate) { t.at.y = t.at.y - gone; t.at.x = raw between(t.at.x, 0i64, cols - 1i64); t.at.waits = false; }
+    t.kept_other.y = raw between(t.kept_other.y - gone, 0i64, high - 1i64);
+    t.kept_other.x = raw between(t.kept_other.x, 0i64, cols - 1i64);
+    pass NIL;
+};
+pub func:set_size = NIL(Terminal->:t, int64:cols, int64:high) never fails {
+    int64:w = raw between(cols, 1i64, MOST_COLS);
+    int64:h = raw between(high, 1i64, MOST_ROWS);
+    if ((w == t.cols) && (h == t.high)) { pass NIL; }
+    drop reflow_main(t, w, h);
+    drop cut_other(t, w, h);
+    // A block isn't one any more where rows are broken elsewhere
+    if (t.alternate || ((t.chosen.how == ChooseBy.Block) && (w != t.cols))) { t.chosen.some = false; }
+    if (t.alternate) { t.view = NOWHERE; }
+    t.cols = w;
+    t.high = h;
+    t.top = 0i64; t.bottom = h - 1i64;
+    t.top_other = 0i64; t.bottom_other = h - 1i64;
+    if (t.tabs.count < w) { drop usual_tabs(t, t.tabs.count); }
+    bool:waits = t.at.waits;
+    drop moved(t);
+    t.at.waits = waits;
+    if (raw has_mode(t, MODE_RESIZE)) { drop report_resize(t); }
+    pass NIL;
+};

@@ -1,0 +1,139 @@
+mod:pty_player;
+
+// Starts programs in a terminal, types what it is told to, and says what is on the screen: for tests/trm02_pty.py and its like.
+use "../../nitpick/lib/nproc.npk".{ProcArgs};
+use "../src/contracts/term_types.npk".*;
+use "../src/pty/pty_session.npk".*;
+use "../src/term/terminal.npk".*;
+use "../src/term/term_state.npk".*;
+use "../src/term/reflow.npk".{set_size};
+use "../src/term/chosen.npk".{choose_all, chosen_text};
+use "../../npkgui/src/system/os_files.npk".{WholeFile, Folder, read_folder};
+use "../../npkgui/src/host/host_types.npk".{WaitFile};
+use "../../npkgui/src/host/waiting.npk".{wait_for};
+use "./batch.npk".*;
+
+fixed int64:PATIENCE = 20000000000i64;
+func:four_of = int64(fixed uint8[]:b, int64:at) never fails { pass (b[at] => int64) | ((b[at + 1i64] => int64) << 8i64) | ((b[at + 2i64] => int64) << 16i64) | ((b[at + 3i64] => int64) << 24i64); };
+func:put_n = NIL(List<uint8>->:o, int64:v, int64:n) never fails { int64:i = 0i64; while (i < n) decreases (n - i) { drop list_push(o, ((v >> (8i64 * i)) & 255i64) =>! uint8); i = i + 1i64; } pass NIL; };
+func:put_all = NIL(List<uint8>->:o, fixed uint8[]:b) never fails { drop put_n(o, b.len, 4i64); int64:i = 0i64; while (i < b.len) decreases (b.len - i) { drop list_push(o, b[i]); i = i + 1i64; } pass NIL; };
+func:text_of = string(fixed uint8[]:b, int64:at) never fails { fixed uint8[]:t = b[at + 4i64...at + 4i64 + (raw four_of(b, at))]; pass string_concat(string_from_bytes(t.ptr, t.len), ""); };
+func:behind = int64(fixed uint8[]:b, int64:at) never fails { pass at + 4i64 + (raw four_of(b, at)); };
+func:holds = bool(fixed uint8[]:all, fixed uint8[]:what) never fails {
+    int64:i = 0i64;
+    while (i + what.len <= all.len) decreases (all.len - i) {
+        int64:k = 0i64;
+        while (k < what.len) decreases (what.len - k) { if (all[i + k] != what[k]) { break; } k = k + 1i64; }
+        if (k == what.len) { pass true; }
+        i = i + 1i64;
+    }
+    pass false;
+};
+func:everything = List<uint8>(Terminal->:t) never fails { List<uint8>:o = raw list_init::<uint8>(4096i64); drop choose_all(t); drop chosen_text(t, @o, 16777216i64); t.chosen = NOTHING_CHOSEN; pass move(o); };
+func:has_ended = bool(Terminal->:t) never fails { int64:i = 0i64; while (i < t.events.count) decreases (t.events.count - i) { if (t.events[i].kind == TermEventKind.Ended) { pass true; } i = i + 1i64; } pass false; };
+// A turn of what a window does: waits, takes what has come, and looks whether the program is still there
+func:turn = NIL(PtySession->:s, Terminal->:t, int64:until) never fails {
+    List<WaitFile>:files = raw list_init::<WaitFile>(2i64);
+    drop pty_files(s, @files);
+    if (files.count == 0i64) { pass NIL; }
+    drop wait_for(files[0i64...files.count], until);
+    drop pty_push(s);
+    discard(raw pty_drain(s, t, mono_now() + 4000000i64, 1048576i64));
+    drop pty_tend(s, t, mono_now());
+    pass NIL;
+};
+func:open_files = int64() never fails { Folder:f = raw read_folder(string_bytes("/proc/self/fd"), 100000i64); pass f.entries.count; };
+func:trouble_of = int64(PtySpawnSpec->:w, PtySession->:into) never fails {
+    Result<PtySession>:r = pty_spawn(w);
+    if (r.is_error) { pass (is (r.err == ETrmNoTrampoline) : 1i64 : (is (r.err == ETrmTooLong) : 2i64 : (is (r.err == ETrmTty) : 3i64 : (is (r.err == ETrmSpawn) : 4i64 : 6i64)))); }
+    <-into = move(r.value);
+    pass 0i64;
+};
+func:main = int32(cstring[]:argv) {
+    WholeFile:f = raw load_cases(argv);
+    if (!f.good) { exit 2i32; }
+    Answers:out = raw no_answers();
+    fixed uint8[]:all = f.bytes[0i64...f.bytes.len];
+    int64:at = 0i64;
+    while (at < all.len) unbounded {
+        Case:c = raw case_at(all, at);
+        at = c.to;
+        fixed uint8[]:b = all[c.from...c.to];
+        PtySpawnSpec:w = raw usual_shell(c.n[0], c.n[1]);
+        w.cell_width = c.n[2];
+        w.cell_height = c.n[3];
+        w.bare = c.n[4] == 1i64;
+        w.trampoline = raw text_of(b, 0i64);
+        int64:p = raw behind(b, 0i64);
+        w.folder = raw text_of(b, p);
+        p = raw behind(b, p);
+        w.program = raw text_of(b, p);
+        p = raw behind(b, p);
+        int64:n = raw four_of(b, p);
+        p = p + 4i64;
+        while (n > 0i64) decreases n { drop list_push(@w.args, raw text_of(b, p)); p = raw behind(b, p); n = n - 1i64; }
+        n = raw four_of(b, p);
+        p = p + 4i64;
+        while (n > 0i64) decreases n { drop list_push(@w.env, raw text_of(b, p)); p = raw behind(b, p); n = n - 1i64; }
+        if (c.n[5] > 0i64) {
+            // So many at once
+            List<PtySession>:many = raw list_init::<PtySession>(16i64);
+            int64:trouble = 0i64;
+            int64:k = 0i64;
+            while (k < c.n[5]) decreases (c.n[5] - k) { PtySession:s = raw no_pty(); trouble = raw trouble_of(@w, @s); if (trouble != 0i64) { break; } drop list_push(@many, move(s)); k = k + 1i64; }
+            int64:i = 0i64;
+            int64:begun = mono_now();
+            while (i < many.count) decreases (many.count - i) { drop pty_close(@many[i]); i = i + 1i64; }
+            drop answer(@out, k, trouble, (mono_now() - begun) / 1000000i64, raw open_files(), string_bytes(""));
+            continue;
+        }
+        Terminal:t = raw new_terminal(c.n[0], c.n[1], USUAL_LIMITS);
+        PtySession:s = raw no_pty();
+        int64:trouble = raw trouble_of(@w, @s);
+        List<uint8>:notes = raw list_init::<uint8>(64i64);
+        int64:step = 0i64;
+        while ((p < b.len) && (trouble == 0i64)) unbounded {
+            int64:to = raw behind(b, p);
+            fixed uint8[]:d = b[p + 4i64...to];
+            p = to;
+            step = step + 1i64;
+            uint8:what = d[0i64];
+            fixed uint8[]:more = d[1i64...d.len];
+            int64:end_at = mono_now() + PATIENCE;
+            if (what == 119u8) { drop list_push(@notes, is (raw pty_write(@s, more)) : 43u8 : 45u8); }      // w: type it
+            if (what == 117u8) {                                                                            // u: until this is somewhere
+                while (true) unbounded {
+                    List<uint8>:e = raw everything(@t);
+                    if (raw holds(e[0i64...e.count], more)) { break; }
+                    if (s.told || (mono_now() > end_at)) { trouble = 100i64 + step; break; }
+                    drop turn(@s, @t, end_at);
+                }
+            }
+            if (what == 101u8) { while (!(raw has_ended(@t))) unbounded { if (mono_now() > end_at) { trouble = 100i64 + step; break; } drop turn(@s, @t, end_at); } }      // e: until it has ended
+            if (what == 112u8) { end_at = mono_now() + ((raw four_of(more, 0i64)) * 1000000i64); while (mono_now() < end_at) unbounded { if (s.told) { break; } drop turn(@s, @t, end_at); } }      // p: so many ms
+            if (what == 122u8) { drop pause_ms(raw four_of(more, 0i64)); }                                  // z: and nobody reads
+            if (what == 114u8) { drop set_size(@t, raw four_of(more, 0i64), raw four_of(more, 4i64)); drop pty_resize(@s, raw four_of(more, 0i64), raw four_of(more, 4i64), raw four_of(more, 8i64), raw four_of(more, 12i64)); }      // r
+            if (what == 102u8) { drop list_push(@notes, is (raw is_busy(@s)) : 66u8 : 105u8); string:folder = raw front_folder(@s); drop put_all(@notes, string_bytes(folder)); }      // f: what runs in front
+            if (what == 110u8) { drop put_n(@notes, s.process, 4i64); }                                     // n
+            if (what == 99u8) { int64:begun = mono_now(); drop pty_close(@s); drop put_n(@notes, (mono_now() - begun) / 1000000i64, 4i64); }                       // c
+        }
+        List<uint8>:e = raw everything(@t);
+        List<uint8>:o = raw list_init::<uint8>(64i64);
+        drop put_all(@o, e[0i64...e.count]);
+        drop put_all(@o, notes[0i64...notes.count]);
+        drop put_n(@o, s.bytes_read, 8i64);
+        drop pty_close(@s);
+        drop answer(@out, s.code, s.signal, trouble, raw open_files(), o[0i64...o.count]);
+    }
+    drop say_out(@out);
+    exit 0i32;
+};
+func:pause_ms = NIL(int64:ms) never fails { List<WaitFile>:none = raw list_init::<WaitFile>(1i64); drop wait_for(none[0i64...0i64], mono_now() + (ms * 1000000i64)); pass NIL; };
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds, IntOverflow, CastRange, DivByZero, DivOverflow, ShiftRange, LimitViolated, DecreasesViolated, HeapOom, HeapBadRequest, StackExhausted, MachineFault, Unreachable, WildLeak, DeadlineExceeded) { exit 90i32; },
+        (ETrmNoTrampoline, ETrmTooLong, ETrmTty, ETrmSpawn) { exit 92i32; },
+        (nproc.EProcArgs, nproc.EProcSpawn, nproc.EProcDeadline, nproc.EProcWait) { exit 91i32; },
+        (*) { exit 99i32; }
+    }
+};

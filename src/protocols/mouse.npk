@@ -1,0 +1,83 @@
+mod:mouse;
+
+// What a program gets of the mouse, of a window that somebody uses or doesn't, and of a wheel that it hasn't asked for.
+use "../contracts/term_types.npk".*;
+use "../term/term_state.npk".*;
+use "../../../npkgui/src/ui/events.npk".{MOD_SHIFT, MOD_CTRL, MOD_ALT};
+
+#[derive(Copy)]
+pub enum:MouseMove = { Press; Release; Move; };
+// `button`: 1 left, 2 middle, 3 right; 4 and 5 are the wheel up and down, 6 and 7 to the left and to the right; 8 and 9 back and on. Of a move it's 0, for the terminal knows which ones are held.
+// The cell, and the pixel in the whole grid, both from 0
+#[derive(Copy)]
+pub struct:TermMouse = { MouseMove:how; int64:button; int64:x; int64:y; int64:pixel_x; int64:pixel_y; int64:mods; };
+
+func:put_word = NIL(List<uint8>->:out, string:s) never fails { fixed uint8[]:b = string_bytes(s); int64:i = 0i64; while (i < b.len) decreases (b.len - i) { drop list_push(out, b[i]); i = i + 1i64; } pass NIL; };
+// As the program numbers them
+func:number_of_button = int64(int64:b) pure never fails {
+    if ((b >= 1i64) && (b <= 3i64)) { pass b - 1i64; }
+    if ((b >= 4i64) && (b <= 7i64)) { pass 60i64 + b; }
+    pass 120i64 + b;
+};
+func:first_held = int64(int64:held) pure never fails {
+    int64:b = 1i64;
+    while (b <= 9i64) decreases (10i64 - b) { if ((held & (1i64 << b)) != 0i64) { pass b; } b = b + 1i64; }
+    pass 0i64;
+};
+func:within = int64(int64:v, int64:n) pure never fails { if (v < 0i64) { pass 0i64; } pass is (v >= n) : (is (n < 1i64) : 0i64 : n - 1i64) : v; };
+// Whether the program wants the mouse at all. Where it does, somebody has to hold Shift to choose text
+pub func:wants_mouse = bool(Terminal->:t) never fails { pass t.mouse != MouseMode.Off; };
+pub func:put_mouse = NIL(List<uint8>->:out, Terminal->:t, TermMouse:m) never fails {
+    bool:wheel = (m.button >= 4i64) && (m.button <= 7i64);
+    int64:held = t.buttons_down;
+    if ((m.how != MouseMove.Move) && ((m.button < 1i64) || (m.button > 9i64))) { pass NIL; }
+    if ((m.how == MouseMove.Press) && !wheel) { t.buttons_down = held | (1i64 << m.button); }
+    if (m.how == MouseMove.Release) { t.buttons_down = held & ~(1i64 << m.button); }
+    if (t.mouse == MouseMode.Off) { pass NIL; }
+    bool:pixels = (t.modes & MODE_MOUSE_PIXELS) != 0i64;
+    int64:x = is (pixels) : raw within(m.pixel_x, t.cols * t.cell_width) : raw within(m.x, t.cols);
+    int64:y = is (pixels) : raw within(m.pixel_y, t.high * t.cell_height) : raw within(m.y, t.high);
+    int64:b = 0i64;
+    if (m.how == MouseMove.Move) {
+        int64:first = raw first_held(held);
+        if ((t.mouse == MouseMode.Press) || ((t.mouse == MouseMode.Drag) && (first == 0i64))) { pass NIL; }
+        // A move within one cell isn't one
+        if ((t.mouse_x == x) && (t.mouse_y == y)) { pass NIL; }
+        b = 32i64 + (is (first == 0i64) : 3i64 : raw number_of_button(first));
+    }
+    else {
+        if (wheel && (m.how == MouseMove.Release)) { pass NIL; }
+        b = raw number_of_button(m.button);
+    }
+    t.mouse_x = x;
+    t.mouse_y = y;
+    int64:mods = (is ((m.mods & MOD_SHIFT) != 0i64) : 4i64 : 0i64) | (is ((m.mods & MOD_ALT) != 0i64) : 8i64 : 0i64) | (is ((m.mods & MOD_CTRL) != 0i64) : 16i64 : 0i64);
+    if (pixels || ((t.modes & MODE_MOUSE_SGR) != 0i64)) {
+        drop put_word(out, `&{"\x1b[<"}&{b + mods};&{x + 1i64};&{y + 1i64}&{is (m.how == MouseMove.Release) : "m" : "M"}`);
+        pass NIL;
+    }
+    // As it was before: one byte for each of them, so that there is nothing to say about the cells behind the 223rd
+    if ((x > 222i64) || (y > 222i64)) { pass NIL; }
+    if (m.how == MouseMove.Release) { b = 3i64; }
+    if (b + mods > 223i64) { pass NIL; }
+    drop put_word(out, "\x1b[M");
+    drop list_push(out, (b + mods + 32i64) =>! uint8);
+    drop list_push(out, (x + 33i64) =>! uint8);
+    drop list_push(out, (y + 33i64) =>! uint8);
+    pass NIL;
+};
+// The wheel, where the program hasn't asked for the mouse but has the screen to itself: as many keys as rows. Below 0 is up. Whether there were any
+pub func:put_wheel_keys = bool(List<uint8>->:out, Terminal->:t, int64:rows) never fails {
+    if ((t.mouse != MouseMode.Off) || !t.alternate || ((t.modes & MODE_WHEEL_KEYS) == 0i64)) { pass false; }
+    int64:n = is (rows < 0i64) : 0i64 - rows : rows;
+    while (n > 0i64) decreases n { drop put_word(out, is ((t.modes & MODE_CURSOR_KEYS) != 0i64) : "\x1bO" : "\x1b["); drop list_push(out, is (rows < 0i64) : 65u8 : 66u8); n = n - 1i64; }
+    pass true;
+};
+// Somebody uses this terminal from now on, or another one
+pub func:put_focus = NIL(List<uint8>->:out, Terminal->:t, bool:yes) never fails {
+    if (t.focused == yes) { pass NIL; }
+    t.focused = yes;
+    if (!yes) { t.buttons_down = 0i64; }
+    if ((t.modes & MODE_FOCUS) != 0i64) { drop put_word(out, is (yes) : "\x1b[I" : "\x1b[O"); }
+    pass NIL;
+};

@@ -1,0 +1,134 @@
+mod:looks;
+
+// SGR: colours and looks of what is written next.
+use "../../../npkgui/src/system/os_files.npk".{add_all};
+use "../contracts/term_types.npk".*;
+use "../parser/vt_parser.npk".*;
+use "./term_state.npk".*;
+use "./words.npk".*;
+
+// The number of a cell for its link and the colour of its underline
+pub func:choose_extra = NIL(Terminal->:t) never fails {
+    if ((raw is_out_of_extras(@t.extras)) && ((t.at.link != 0i64) || (t.at.line != USUAL))) { drop collect_extras(t); }
+    t.at.pen.extra = (raw intern_extra(@t.extras, Extra{ link: t.at.link, line: t.at.line })) =>! uint16;
+    pass NIL;
+};
+// --- Too many links: those that no cell has any more are forgotten, and the others get new numbers
+func:note_used = NIL(List<bool>->:used, fixed TermCell[]:cells) never fails { int64:i = 0i64; while (i < cells.len) decreases (cells.len - i) { (<-used)[cells[i].extra => int64] = true; i = i +% 1i64; } pass NIL; };
+func:collect_extras = NIL(Terminal->:t) never fails {
+    List<bool>:used = raw list_init::<bool>(MOST_EXTRAS + 1i64);
+    int64:i = 0i64;
+    while (i <= MOST_EXTRAS) decreases (MOST_EXTRAS + 1i64 - i) { drop list_push(@used, false); i = i +% 1i64; }
+    drop note_used(@used, t.main.cells[0i64...t.main.cells.count]);
+    drop note_used(@used, t.other.cells[0i64...t.other.cells.count]);
+    drop note_used(@used, t.cold.line[0i64...t.cold.line.count]);
+    i = 0i64;
+    while (i < t.cold.open.looks.count) decreases (t.cold.open.looks.count - i) { used[(t.cold.open.looks[i].look >> 16u32) => int64] = true; i = i + 1i64; }
+    i = 0i64;
+    while (i < t.cold.pages.count) decreases (t.cold.pages.count - i) {
+        int64:k = 0i64;
+        while (k < t.cold.pages[i].extras.count) decreases (t.cold.pages[i].extras.count - k) { used[t.cold.pages[i].extras[k] => int64] = true; k = k + 1i64; }
+        i = i + 1i64;
+    }
+    used[t.kept.pen.extra => int64] = true;
+    used[t.kept_other.pen.extra => int64] = true;
+    used[t.at.pen.extra => int64] = true;
+    // The link of just now may not be in any cell yet
+    List<uint8>:address = raw list_init::<uint8>(MOST_LINK);
+    List<uint8>:id = raw list_init::<uint8>(MOST_LINK_ID);
+    drop add_all(@address, raw address_of(@t.extras, t.at.link));
+    drop add_all(@id, raw id_of(@t.extras, t.at.link));
+    drop free_extras(@t.extras, used[0i64...used.count]);
+    t.at.link = is (address.count > 0i64) : raw intern_link(@t.extras, address[0i64...address.count], id[0i64...id.count]) : 0i64;
+    t.kept.link = raw link_of(@t.extras, t.kept.pen.extra);
+    t.kept_other.link = raw link_of(@t.extras, t.kept_other.pen.extra);
+    pass NIL;
+};
+
+// --- SGR
+func:set_look = NIL(Terminal->:t, uint16:less, uint16:more) never fails { t.at.pen.look = (t.at.pen.look & ~less) | more; pass NIL; };
+#[derive(Copy)]
+struct:ColorWish = { bool:good; uint32:color; int64:next; };    // `next`: the first parameter that doesn't belong to it
+func:is_byte = bool(int64:v) pure never fails { pass (v >= 0i64) && (v <= 255i64); };
+func:rgb = uint32(int64:r, int64:g, int64:b) pure never fails { pass (((r << 16i64) | (g << 8i64) | b) =>! uint32); };
+// 38, 48 or 58 stands at `i`. With colons: 5:n, 2:r:g:b, and 2:space:r:g:b, as the standard has it. With semicolons: 5;n and 2;r;g;b
+func:color_at = ColorWish(VtSequence->:q, int64:i) never fails {
+    if (raw is_part(q, i + 1i64)) {
+        int64:n = 0i64;
+        while ((n < MOST_PARAMS) && (raw is_part(q, i + 1i64 + n))) decreases (MOST_PARAMS - n) { n = n + 1i64; }
+        int64:kind = raw param(q, i + 1i64, 0i64);
+        ColorWish:w = ColorWish{ good: false, color: USUAL, next: i + 1i64 + n };
+        if ((kind == 5i64) && (n >= 2i64)) { int64:v = raw param(q, i + 2i64, 0i64); w.good = raw is_byte(v); w.color = PALETTE | ((v & 255i64) =>! uint32); }
+        if ((kind == 2i64) && (n >= 4i64)) {
+            int64:at = is (n >= 5i64) : i + 3i64 : i + 2i64;
+            int64:r = raw param(q, at, 0i64); int64:g = raw param(q, at + 1i64, 0i64); int64:b = raw param(q, at + 2i64, 0i64);
+            w.good = (raw is_byte(r)) && (raw is_byte(g)) && (raw is_byte(b));
+            if (w.good) { w.color = raw rgb(r, g, b); }
+        }
+        pass w;
+    }
+    int64:kind = raw param(q, i + 1i64, 0i64);
+    if (kind == 5i64) { int64:v = raw param(q, i + 2i64, 0i64); pass ColorWish{ good: (raw is_byte(v)) && (i + 2i64 < q.count), color: PALETTE | ((v & 255i64) =>! uint32), next: i + 3i64 }; }
+    if (kind == 2i64) {
+        int64:r = raw param(q, i + 2i64, 0i64); int64:g = raw param(q, i + 3i64, 0i64); int64:b = raw param(q, i + 4i64, 0i64);
+        bool:good = (raw is_byte(r)) && (raw is_byte(g)) && (raw is_byte(b)) && (i + 4i64 < q.count);
+        pass ColorWish{ good: good, color: is (good) : raw rgb(r, g, b) : USUAL, next: i + 5i64 };
+    }
+    pass ColorWish{ good: false, color: USUAL, next: i + 2i64 };
+};
+pub func:plain_look = NIL(Terminal->:t) never fails {
+    t.at.pen.ink = USUAL;
+    t.at.pen.paper = USUAL;
+    t.at.pen.look = t.at.pen.look & KINDS;
+    t.at.line = USUAL;
+    drop choose_extra(t);
+    pass NIL;
+};
+pub func:choose_look = NIL(Terminal->:t, VtSequence->:q) never fails {
+    if (q.count == 0i64) { drop plain_look(t); pass NIL; }
+    int64:i = 0i64;
+    while (i < q.count) decreases (q.count - i) {
+        int64:v = raw param(q, i, 0i64);
+        int64:here = i;
+        i = i + 1i64;
+        if (raw is_part(q, here)) { continue; }
+        if ((v == 38i64) || (v == 48i64) || (v == 58i64)) {
+            ColorWish:w = raw color_at(q, here);
+            i = is (w.next > here) : w.next : i;
+            if (w.good) { if (v == 38i64) { t.at.pen.ink = w.color; } else if (v == 48i64) { t.at.pen.paper = w.color; } else { t.at.line = w.color; drop choose_extra(t); } }
+            continue;
+        }
+        if (v == 4i64) {
+            int64:how = is (raw is_part(q, i)) : raw param(q, i, 1i64) : 1i64;
+            if ((how >= 0i64) && (how <= 5i64)) { drop set_look(t, UNDERLINES, (how << 8i64) =>! uint16); }
+            continue;
+        }
+        if (v == 0i64) { drop plain_look(t); }
+        else if (v == 1i64) { drop set_look(t, 0u16, BOLD); }
+        else if (v == 2i64) { drop set_look(t, 0u16, FAINT); }
+        else if (v == 3i64) { drop set_look(t, 0u16, ITALIC); }
+        else if (v == 5i64) { drop set_look(t, 0u16, BLINK); }
+        else if (v == 6i64) { drop set_look(t, 0u16, BLINK); }
+        else if (v == 7i64) { drop set_look(t, 0u16, INVERSE); }
+        else if (v == 8i64) { drop set_look(t, 0u16, HIDDEN); }
+        else if (v == 9i64) { drop set_look(t, 0u16, STRUCK); }
+        else if (v == 21i64) { drop set_look(t, UNDERLINES, 512u16); }
+        else if (v == 22i64) { drop set_look(t, BOLD | FAINT, 0u16); }
+        else if (v == 23i64) { drop set_look(t, ITALIC, 0u16); }
+        else if (v == 24i64) { drop set_look(t, UNDERLINES, 0u16); }
+        else if (v == 25i64) { drop set_look(t, BLINK, 0u16); }
+        else if (v == 27i64) { drop set_look(t, INVERSE, 0u16); }
+        else if (v == 28i64) { drop set_look(t, HIDDEN, 0u16); }
+        else if (v == 29i64) { drop set_look(t, STRUCK, 0u16); }
+        else if ((v >= 30i64) && (v <= 37i64)) { t.at.pen.ink = PALETTE | ((v - 30i64) =>! uint32); }
+        else if (v == 39i64) { t.at.pen.ink = USUAL; }
+        else if ((v >= 40i64) && (v <= 47i64)) { t.at.pen.paper = PALETTE | ((v - 40i64) =>! uint32); }
+        else if (v == 49i64) { t.at.pen.paper = USUAL; }
+        else if (v == 53i64) { drop set_look(t, 0u16, OVERLINE); }
+        else if (v == 55i64) { drop set_look(t, OVERLINE, 0u16); }
+        else if (v == 59i64) { t.at.line = USUAL; drop choose_extra(t); }
+        else if ((v >= 90i64) && (v <= 97i64)) { t.at.pen.ink = PALETTE | ((v - 82i64) =>! uint32); }
+        else if ((v >= 100i64) && (v <= 107i64)) { t.at.pen.paper = PALETTE | ((v - 92i64) =>! uint32); }
+    }
+    pass NIL;
+};

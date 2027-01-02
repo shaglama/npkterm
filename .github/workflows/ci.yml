@@ -1,0 +1,63 @@
+# Every gate of scripts/ci.sh on GitHub-hosted runners, in four parts.
+# Tools and the other libraries come from .github/ci/pins.env, and what the tests compare with from tests/assets.lock; all are checked by sha256, and nothing here uses a secret. NIKOS is not available on hosted runners, so its proofs are left out there (NPKTERM_ALLOW_NO_NIKOS=1).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    name: gates ${{ matrix.part }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["1/4", "2/4", "3/4", "4/4"]
+    defaults:
+      run:
+        working-directory: npkterm
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: npkterm
+          persist-credentials: false
+
+      - name: Read pins
+        id: pins
+        run: |
+          source .github/ci/pins.env
+          echo "npkc=$NITPICK_COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Check out Nitpick and the libraries beside it
+        run: bash .github/ci/get-siblings.sh
+
+      - name: Tool cache (keyed by compiler commit and CI files)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/npkterm-tools
+          key: npkterm-tools-ubuntu-26.04-npkc-${{ steps.pins.outputs.npkc }}-${{ hashFiles('npkterm/.github/ci/**') }}
+
+      - name: Cache of what the tests compare with
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/npkterm/assets
+          key: npkterm-assets-${{ hashFiles('npkterm/tests/assets.lock') }}
+
+      - name: Set up pinned tools and assets
+        run: bash .github/ci/setup-tools.sh "$HOME/npkterm-tools"
+
+      - name: Run gates
+        run: |
+          source "$HOME/npkterm-tools/env.sh"
+          bash scripts/ci.sh --part ${{ matrix.part }}

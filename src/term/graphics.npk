@@ -1,0 +1,371 @@
+mod:graphics;
+
+// Kitty's graphics: a program sends a picture, says where it goes, and takes it away again. https://sw.kovidgoyal.net/kitty/graphics-protocol/ says how. Only the bytes that come with a command are taken: no file, and no memory that somebody names.
+use "../contracts/term_types.npk".*;
+use "../../../npkimg/src/api/npkimg_api.npk".*;
+use "../../../npkimg/src/contracts/compress_port.npk".{Inflater, ZStep, inflate_open, inflate_step};
+use "../../../npkimg/src/codecs/probe.npk".{probe_as};
+use "../protocols/base64.npk".*;
+use "../protocols/term_pictures.npk".*;
+use "./answers.npk".*;
+use "./edit.npk".{go_to};
+use "./page.npk".*;
+use "./print.npk".{line_down};
+use "./term_state.npk".*;
+use "./view.npk".{ShownRow};
+
+fixed int64:BIGGEST = 4294967295i64;
+fixed int64:PIECE = 262144i64;
+
+// --- What a command says: letters with values, such as a=T,f=100,i=7
+pub func:read_keys = PictureKeys(fixed uint8[]:b) never fails {
+    PictureKeys:k = raw no_keys();
+    k.v[97i64] = 116i64;                        // a=t
+    k.v[102i64] = 32i64;                        // f=32
+    k.v[116i64] = 100i64;                       // t=d
+    k.v[100i64] = 97i64;                        // d=a
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        int64:key = b[i] => int64;
+        if ((i + 2i64 >= b.len) || (key >= 128i64)) { k.good = false; pass k; }
+        if (b[i + 1i64] != 61u8) { k.good = false; pass k; }
+        i = i + 2i64;
+        int64:from = i;
+        if ((key == 97i64) || (key == 116i64) || (key == 100i64) || (key == 111i64)) { k.v[key] = b[i] => int64; i = i + 1i64; }
+        else {
+            bool:minus = b[i] == 45u8;
+            if (minus) { i = i + 1i64; from = i; }
+            int64:n = 0i64;
+            while (i < b.len) decreases (b.len - i) { if ((b[i] < 48u8) || (b[i] > 57u8)) { break; } n = (n * 10i64) + ((b[i] => int64) - 48i64); if (n > BIGGEST) { n = BIGGEST; } i = i + 1i64; }
+            k.v[key] = is (minus) : 0i64 - n : n;
+        }
+        if (i == from) { k.good = false; pass k; }
+        if (i < b.len) { if (b[i] != 44u8) { k.good = false; pass k; } i = i + 1i64; }
+    }
+    pass k;
+};
+func:of = int64(PictureKeys->:k, string:letter) never fails { pass k.v[string_bytes(letter)[0i64] => int64]; };
+
+// --- Answers. Only numbers in them come from the program
+func:say = NIL(Terminal->:t, PictureKeys->:k, int64:id, string:mistake) never fails {
+    bool:fine = string_bytes(mistake).len == 0i64;
+    int64:quiet = raw of(k, "q");
+    int64:number = raw of(k, "I");
+    if ((fine && (quiet >= 1i64)) || (!fine && (quiet >= 2i64)) || ((id == 0i64) && (number == 0i64))) { pass NIL; }
+    string:names = is (id != 0i64) : (is (number != 0i64) : `i=&{id},I=&{number}` : `i=&{id}`) : `I=&{number}`;
+    string:place = is ((raw of(k, "p")) > 0i64) : `,p=&{raw of(k, "p")}` : "";
+    string:word = "OK";
+    if (!fine) { word = string_concat(mistake, ""); }
+    drop answer(t, `&{"\x1b_G"}&{names}&{place};&{word}&{"\x1b\\"}`);
+    pass NIL;
+};
+
+// --- Bytes that come
+// What is wrong with a command that brings a picture, or nothing. Nothing is allocated before this has been asked
+func:mistake_in = string(Pictures->:p, PictureKeys->:k) never fails {
+    if (((raw of(k, "i")) != 0i64) && ((raw of(k, "I")) != 0i64)) { pass "EINVAL:an id and a number"; }
+    if ((raw of(k, "t")) != 100i64) { pass "EINVAL:only pictures in the command itself"; }
+    if (((raw of(k, "o")) != 0i64) && ((raw of(k, "o")) != 122i64)) { pass "EINVAL:unknown compression"; }
+    int64:f = raw of(k, "f");
+    if ((f != 24i64) && (f != 32i64) && (f != 100i64)) { pass "EINVAL:unknown format"; }
+    if (((raw of(k, "U")) != 0i64) || ((raw of(k, "P")) != 0i64)) { pass "EINVAL:only pictures at the cursor"; }
+    if (f != 100i64) { pass raw mistake_in_size(p, raw of(k, "s"), raw of(k, "v")); }
+    pass "";
+};
+pub func:mistake_in_size = string(Pictures->:p, int64:w, int64:h) never fails {
+    if ((w < 1i64) || (h < 1i64)) { pass "EINVAL:no size"; }
+    if ((w > MOST_SIDE) || (h > MOST_SIDE)) { pass "EFBIG:too large"; }
+    if (w * h * 4i64 > p.most) { pass "EFBIG:too large"; }
+    pass "";
+};
+// As many bytes as there are of pixels, or for a file as many as there can be
+func:bytes_of = int64(Pictures->:p, PictureKeys->:k) never fails { int64:f = raw of(k, "f"); pass is (f == 100i64) : p.most : (raw of(k, "s")) * (raw of(k, "v")) * (f / 8i64); };
+// Another piece, and the picture itself behind the last one
+func:take_piece = NIL(Terminal->:t, fixed uint8[]:data, bool:more) never fails {
+    Coming->:c = @t.pictures.coming;
+    if (!c.failed) {
+        bool:good = raw from_base64(@c.bytes, data);
+        if (!good) { drop fail_coming(t, "EINVAL:not Base64"); }
+        else if (c.bytes.count > c.most) { drop fail_coming(t, "EFBIG:more bytes than that"); }
+    }
+    if (more) { pass NIL; }
+    if (!c.failed) { drop finish(t); }
+    drop stop_coming(@t.pictures);
+    pass NIL;
+};
+// What still comes of it is thrown away
+func:fail_coming = NIL(Terminal->:t, string:mistake) never fails {
+    PictureKeys:k = t.pictures.coming.keys;
+    drop say(t, @k, raw of(@k, "i"), mistake);
+    t.pictures.coming.failed = true;
+    t.pictures.coming.bytes = raw list_init::<uint8>(0i64);
+    pass NIL;
+};
+struct:Unpacked = { bool:good; List<uint8>:bytes; };
+// Inflated, and never more than `most` bytes of it
+func:unpack = Unpacked(fixed uint8[]:b, int64:most) never fails {
+    Unpacked:u = Unpacked{ good: false, bytes: raw list_init::<uint8>(0i64) };
+    Inflater:f = raw inflate_open(most);
+    buffer:piece = buffer_new(PIECE);
+    int64:at = 0i64;
+    while (true) unbounded {
+        ZStep:s = raw inflate_step(@f, b[at...b.len], piece[0i64...PIECE], true);
+        int64:i = 0i64;
+        while (i < s.bytes_written) decreases (s.bytes_written - i) { drop list_push(@u.bytes, piece[i]); i = i +% 1i64; }
+        at = at + s.bytes_read;
+        if (s.done) { u.good = true; break; }
+        if ((s.status != ImgStatus.Ok) || ((s.bytes_read == 0i64) && (s.bytes_written == 0i64)) || (u.bytes.count > most)) { break; }
+    }
+    pass move(u);
+};
+fixed DecodeOptions:AS_IT_IS = DecodeOptions{ out_format: PixelFormat.Bgra8Premul, apply_orientation: false, reduce_log2: 0i32, icon_target_px: 0i32 };
+func:limits_in = ImageLimits(int64:most) never fails { pass ImageLimits{ max_width: MOST_SIDE, max_height: MOST_SIDE, max_pixels: most / 4i64, max_alloc_bytes: (2i64 * most) + 4194304i64, max_anim_frames: 1i64, max_ticks: 1000000000i64 }; };
+func:decode_picture = DecodeResult(ImgSession->:s, PictureKeys->:k, fixed uint8[]:b, int64:most) never fails {
+    int64:f = raw of(k, "f");
+    ImageLimits:l = raw limits_in(most);
+    if (f == 100i64) { pass raw decode_as(s, ImgFormat.Png, b, l, AS_IT_IS); }
+    int64:w = raw of(k, "s");
+    pass raw import_raw(s, is (f == 24i64) : PixelFormat.Rgb8Srgb : PixelFormat.Rgba8Srgb, w =>! int32, (raw of(k, "v")) =>! int32, (w * (f / 8i64)) =>! int32, b, l, PixelFormat.Bgra8Premul);
+};
+func:copied_rows = List<uint8>(ImgSession->:s, ImageId:image, int64:width, int64:height) never fails {
+    List<uint8>:o = raw list_init::<uint8>((4i64 * width) * height);
+    int64:stride = (raw image_surface(s, image)).stride_bytes => int64;
+    uint8[]:b = raw image_pixels(s, image);
+    int64:y = 0i64;
+    while (y < height) decreases (height - y) { int64:i = y * stride; int64:stop = i + (4i64 * width); while (i < stop) decreases (stop - i) { drop list_push(@o, b[i]); i = i + 1i64; } y = y + 1i64; }
+    pass move(o);
+};
+// All of it is there
+func:finish = NIL(Terminal->:t) never fails {
+    Pictures->:p = @t.pictures;
+    PictureKeys:k = p.coming.keys;
+    int64:f = raw of(@k, "f");
+    List<uint8>:b = raw list_init::<uint8>(0i64);
+    if ((raw of(@k, "o")) == 122i64) {
+        int64:most = p.coming.most;
+        int64:size = raw of(@k, "S");
+        if ((f == 100i64) && (size > 0i64) && (size < most)) { most = size; }
+        Unpacked:u = raw unpack(p.coming.bytes[0i64...p.coming.bytes.count], raw size_of_pixels(p, @k, most));
+        if (!u.good) { drop fail_coming(t, "EINVAL:it can't be unpacked"); pass NIL; }
+        p.coming.bytes = move(u.bytes);
+    }
+    int64:n = p.coming.bytes.count;
+    int64:w = raw of(@k, "s");
+    int64:h = raw of(@k, "v");
+    if (f == 100i64) {
+        ImgHeaderInfo:head = raw probe_as(ImgFormat.Png, p.coming.bytes[0i64...n]);
+        if (head.status != ImgStatus.Ok) { drop fail_coming(t, "EBADPNG:not a PNG file"); pass NIL; }
+        w = head.width => int64;
+        h = head.height => int64;
+        string:mistake = raw mistake_in_size(p, w, h);
+        if (string_bytes(mistake).len > 0i64) { drop fail_coming(t, mistake); pass NIL; }
+    }
+    else if (n != w * h * (f / 8i64)) { drop fail_coming(t, "ENODATA:another number of bytes"); pass NIL; }
+    bool:asks = (raw of(@k, "a")) == 113i64;
+    int64:id = raw of(@k, "i");
+    ImgSession:s = raw session_new();
+    if (asks) {
+        // Only whether it could: it isn't kept, and nothing makes room for it
+        DecodeResult:r = raw decode_picture(@s, @k, p.coming.bytes[0i64...n], p.most);
+        drop say(t, @k, id, is (r.status == ImgStatus.Ok) : "" : "EBADPNG:it can't be read");
+        pass NIL;
+    }
+    // Another picture with the same id takes its place
+    if (id != 0i64) { int64:was = raw picture_by_id(p, id); if (was >= 0i64) { drop drop_at(p, was); } }
+    drop forget_gone(t);
+    discard(raw make_room(p, (4i64 * w) * h));
+    DecodeResult:r = raw decode_picture(@s, @k, p.coming.bytes[0i64...n], p.most);
+    if (r.status != ImgStatus.Ok) { drop fail_coming(t, "EBADPNG:it can't be read"); pass NIL; }
+    int64:number = raw of(@k, "I");
+    if (number != 0i64) { id = raw spare_id(p); }
+    int64:serial = raw add_picture(p, id, number, w, h, raw copied_rows(@s, r.image, w, h));
+    string:mistake = "";
+    if ((raw of(@k, "a")) == 84i64) { mistake = raw place(t, @k, raw picture_with(p, serial)); }
+    drop say(t, @k, id, mistake);
+    drop drop_lost(p);
+    pass NIL;
+};
+func:size_of_pixels = int64(Pictures->:p, PictureKeys->:k, int64:most) never fails { int64:n = raw bytes_of(p, k); pass is (n < most) : n : most; };
+
+// --- Where they go
+func:part_up = int64(int64:a, int64:b) pure never fails { pass (a + b - 1i64) / b; };
+// At the cursor. What is wrong with it, or nothing
+func:place = string(Terminal->:t, PictureKeys->:k, int64:at) never fails {
+    TermPicture:g = t.pictures.all[at];
+    int64:cw = is (t.cell_width > 0i64) : t.cell_width : 8i64;
+    int64:ch = is (t.cell_height > 0i64) : t.cell_height : 16i64;
+    int64:x = raw between(raw of(k, "x"), 0i64, g.width);
+    int64:y = raw between(raw of(k, "y"), 0i64, g.height);
+    int64:w = is ((raw of(k, "w")) > 0i64) : raw of(k, "w") : g.width;
+    int64:h = is ((raw of(k, "h")) > 0i64) : raw of(k, "h") : g.height;
+    if (w > g.width - x) { w = g.width - x; }
+    if (h > g.height - y) { h = g.height - y; }
+    if ((w < 1i64) || (h < 1i64)) { pass "EINVAL:nothing of it"; }
+    int64:cols = raw between(raw of(k, "c"), 0i64, MOST_COLS);
+    int64:rows = raw between(raw of(k, "r"), 0i64, MOST_ROWS);
+    int64:sx = raw between(raw of(k, "X"), 0i64, cw - 1i64);
+    int64:sy = raw between(raw of(k, "Y"), 0i64, ch - 1i64);
+    // In parts of a cell: as large as it is, as many cells as somebody wants, or with one of the two sides as the other one wants it
+    int64:width = is (cols > 0i64) : cols * CELL : (w * CELL) / cw;
+    int64:height = is (rows > 0i64) : rows * CELL : (h * CELL) / ch;
+    if ((cols > 0i64) && (rows == 0i64)) { height = ((((h * cols) * cw) * 4096i64) / (w * ch)) * (CELL / 4096i64); }
+    if ((rows > 0i64) && (cols == 0i64)) { width = ((((w * rows) * ch) * 4096i64) / (h * cw)) * (CELL / 4096i64); }
+    width = raw between(width, 1i64, 4i64 * MOST_COLS * CELL);
+    height = raw between(height, 1i64, 4i64 * MOST_ROWS * CELL);
+    int64:over = is (cols > 0i64) : cols : raw part_up(((sx * CELL) / cw) + width, CELL);
+    int64:down = is (rows > 0i64) : rows : raw part_up(((sy * CELL) / ch) + height, CELL);
+    Page->:p = raw page_of(t);
+    drop add_placed(@t.pictures, TermPlaced{ serial: g.serial, id: is (g.id != 0i64) : raw of(k, "p") : 0i64, line: p.passed + (p.count - p.high) + t.at.y, x: t.at.x, cols: over, rows: down, gone_above: 0i64, gone_below: 0i64,
+                                             shift_x: (sx * CELL) / cw, shift_y: (sy * CELL) / ch, width: width, height: height, from_x: x, from_y: y, part_width: w, part_height: h, layer: raw of(k, "z") });
+    if ((raw of(k, "C")) == 1i64) { pass ""; }
+    // The cursor stands behind its last row
+    int64:i = 1i64;
+    while (i < down) decreases (down - i) { drop line_down(t); i = i + 1i64; }
+    drop go_to(t, t.at.x + over, t.at.y);
+    pass "";
+};
+// Places whose last row has gone for good
+func:forget_gone = NIL(Terminal->:t) never fails {
+    Page->:p = raw page_of(t);
+    int64:i = t.pictures.placed.count - 1i64;
+    while (i >= 0i64) decreases i { TermPlaced:q = t.pictures.placed[i]; if ((q.line + q.rows) - q.gone_below <= p.passed) { drop remove_placed(@t.pictures, i); } i = i - 1i64; }
+    drop drop_lost(@t.pictures);
+    pass NIL;
+};
+
+// --- Away with them
+#[derive(Copy)]
+struct:Which = { int64:how; int64:serial; int64:id; int64:x; int64:y; int64:layer; int64:low; int64:high; int64:top; int64:bottom; };
+func:is_meant = bool(TermPlaced->:q, int64:id, Which->:w) never fails {
+    int64:first = q.line + q.gone_above;
+    int64:behind = (q.line + q.rows) - q.gone_below;
+    bool:seen = (behind > w.top) && (first <= w.bottom);
+    bool:over = (w.x >= q.x) && (w.x < q.x + q.cols);
+    bool:down = (w.y >= first) && (w.y < behind);
+    if (w.how == 97i64) { pass seen; }                                                          // a
+    if ((w.how == 105i64) || (w.how == 110i64)) { pass (q.serial == w.serial) && ((w.id == 0i64) || (q.id == w.id)); }         // i, n
+    if ((w.how == 99i64) || (w.how == 112i64)) { pass over && down; }                           // c, p
+    if (w.how == 113i64) { pass over && down && (q.layer == w.layer); }                         // q
+    if (w.how == 114i64) { pass (id >= w.low) && (id <= w.high) && (id != 0i64); }              // r
+    if (w.how == 120i64) { pass over && seen; }                                                 // x
+    if (w.how == 121i64) { pass down; }                                                         // y
+    if (w.how == 122i64) { pass q.layer == w.layer; }                                           // z
+    pass false;
+};
+func:take_away = NIL(Terminal->:t, PictureKeys->:k) never fails {
+    Pictures->:p = @t.pictures;
+    Page->:g = raw page_of(t);
+    int64:top = g.passed + (g.count - g.high);
+    int64:d = raw of(k, "d");
+    bool:data = (d >= 65i64) && (d <= 90i64);                       // a capital: the picture itself, too
+    int64:how = is (data) : d + 32i64 : d;
+    Which:w = Which{ how: how, serial: -1i64, id: raw of(k, "p"), x: (raw of(k, "x")) - 1i64, y: (top + (raw of(k, "y"))) - 1i64, layer: raw of(k, "z"), low: raw of(k, "x"), high: raw of(k, "y"), top: top, bottom: top + t.high - 1i64 };
+    if (how == 99i64) { w.x = t.at.x; w.y = top + t.at.y; }
+    if ((how == 105i64) || (how == 110i64)) {
+        int64:at = is (how == 105i64) : raw picture_by_id(p, raw of(k, "i")) : raw picture_by_number(p, raw of(k, "I"));
+        if ((at < 0i64) || ((raw of(k, is (how == 105i64) : "i" : "I")) == 0i64)) { pass NIL; }
+        w.serial = p.all[at].serial;
+    }
+    List<int64>:touched = raw list_init::<int64>(4i64);
+    int64:i = p.placed.count - 1i64;
+    while (i >= 0i64) decreases i {
+        TermPlaced:q = p.placed[i];
+        int64:at = raw picture_with(p, q.serial);
+        if (raw is_meant(@q, is (at >= 0i64) : p.all[at].id : 0i64, @w)) { drop list_push(@touched, q.serial); drop remove_placed(p, i); }
+        i = i - 1i64;
+    }
+    if (data) {
+        if (w.serial >= 0i64) { drop list_push(@touched, w.serial); }
+        if (how == 114i64) { i = 0i64; while (i < p.all.count) decreases (p.all.count - i) { if ((p.all[i].id >= w.low) && (p.all[i].id <= w.high) && (p.all[i].id != 0i64)) { drop list_push(@touched, p.all[i].serial); } i = i + 1i64; } }
+        i = 0i64;
+        while (i < touched.count) decreases (touched.count - i) { int64:at = raw picture_with(p, touched[i]); if (at >= 0i64) { if (!(raw is_shown(p, touched[i]))) { drop drop_at(p, at); } } i = i + 1i64; }
+    }
+    drop drop_lost(p);
+    pass NIL;
+};
+
+// A command: G, its keys, and what it brings
+pub func:do_graphics = NIL(Terminal->:t, fixed uint8[]:b) never fails {
+    Pictures->:p = @t.pictures;
+    int64:m = 1i64;
+    while (m < b.len) decreases (b.len - m) { if (b[m] == 59u8) { break; } m = m + 1i64; }
+    PictureKeys:k = raw read_keys(b[1i64...m]);
+    fixed uint8[]:data = b[(is (m < b.len) : m + 1i64 : b.len)...b.len];
+    int64:a = raw of(@k, "a");
+    bool:more = (raw of(@k, "m")) == 1i64;
+    bool:brings = (a == 116i64) || (a == 84i64) || (a == 113i64);
+    if (p.coming.going) {
+        // Another piece has nothing to say but whether there are more
+        if (k.good && brings && ((raw of(@k, "i")) == 0i64) && ((raw of(@k, "I")) == 0i64) && ((raw of(@k, "s")) == 0i64)) {
+            if ((raw of(@k, "q")) != 0i64) { p.coming.keys.v[113i64] = raw of(@k, "q"); }
+            drop take_piece(t, data, more);
+            pass NIL;
+        }
+        drop stop_coming(p);
+    }
+    int64:id = raw of(@k, "i");
+    if (!k.good) { drop say(t, @k, id, "EINVAL:bad keys"); pass NIL; }
+    if (brings) {
+        p.coming.going = true;
+        p.coming.failed = false;
+        p.coming.keys = k;
+        string:mistake = raw mistake_in(p, @k);
+        if (string_bytes(mistake).len > 0i64) { drop fail_coming(t, mistake); } else {
+            int64:n = raw bytes_of(p, @k);
+            p.coming.most = is ((raw of(@k, "o")) == 122i64) : n + (n / 1000i64) + 64i64 : n;
+        }
+        drop take_piece(t, data, more);
+        pass NIL;
+    }
+    if (a == 112i64) {
+        int64:number = raw of(@k, "I");
+        if ((id != 0i64) && (number != 0i64)) { drop say(t, @k, id, "EINVAL:an id and a number"); pass NIL; }
+        int64:at = is (id != 0i64) : raw picture_by_id(p, id) : (is (number != 0i64) : raw picture_by_number(p, number) : -1i64);
+        if (at < 0i64) { drop say(t, @k, id, "ENOENT:no such picture"); pass NIL; }
+        if (((raw of(@k, "U")) != 0i64) || ((raw of(@k, "P")) != 0i64)) { drop say(t, @k, id, "EINVAL:only pictures at the cursor"); pass NIL; }
+        int64:own = p.all[at].id;
+        drop forget_gone(t);
+        at = raw picture_by_id(p, own);
+        if (at < 0i64) { pass NIL; }
+        string:mistake = raw place(t, @k, at);
+        drop say(t, @k, own, mistake);
+        pass NIL;
+    }
+    if (a == 100i64) { drop take_away(t, @k); pass NIL; }
+    drop say(t, @k, id, "EINVAL:nothing that moves");
+    pass NIL;
+};
+
+// --- What is seen of them
+// `y`: the row of the upper edge, from the first one that is seen on, and below 0 where that is further up. `at`: which of all pictures it is
+#[derive(Copy)]
+pub struct:SeenPicture = { int64:y; int64:at; TermPlaced:place; };
+// Those behind the others come first
+pub func:seen_pictures = NIL(Terminal->:t, fixed ShownRow[]:rows, List<SeenPicture>->:out) never fails {
+    Pictures->:p = @t.pictures;
+    if (p.placed.count == 0i64) { pass NIL; }
+    int64:i = 0i64;
+    while (i < rows.len) decreases (rows.len - i) { if (!rows[i].at.cold) { break; } i = i + 1i64; }
+    if (i >= rows.len) { pass NIL; }
+    int64:first = rows[i].at.line - i;
+    i = 0i64;
+    while (i < p.placed.count) decreases (p.placed.count - i) {
+        TermPlaced:q = p.placed[i];
+        i = i + 1i64;
+        int64:y = q.line - first;
+        if (((y + q.rows) - q.gone_below <= 0i64) || (y + q.gone_above >= rows.len)) { continue; }
+        int64:at = raw picture_with(p, q.serial);
+        if (at < 0i64) { continue; }
+        drop list_push(out, SeenPicture{ y: y, at: at, place: q });
+        int64:k = out.count - 1i64;
+        while (k > 0i64) decreases k {
+            SeenPicture:a = (<-out)[k - 1i64];
+            SeenPicture:b = (<-out)[k];
+            if ((a.place.layer < b.place.layer) || ((a.place.layer == b.place.layer) && (p.all[a.at].id <= p.all[b.at].id))) { break; }
+            (<-out)[k - 1i64] = b;
+            (<-out)[k] = a;
+            k = k - 1i64;
+        }
+    }
+    pass NIL;
+};

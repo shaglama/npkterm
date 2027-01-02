@@ -1,0 +1,109 @@
+# The words of npkterm in zh_CN. What the toolkit has already isn't here
+msgid ""
+msgstr ""
+"Project-Id-Version: npkterm\n"
+"Language: zh_CN\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "It has ended with the code"
+msgstr "已结束，退出码"
+
+msgid "Terminals"
+msgstr "终端"
+
+msgid "the bell has rung"
+msgstr "响铃了"
+
+msgid "Close this terminal"
+msgstr "关闭此终端"
+
+msgid "New terminal"
+msgstr "新建终端"
+
+msgid "Close this window?"
+msgstr "关闭此窗口？"
+
+msgid "Close this terminal?"
+msgstr "关闭此终端？"
+
+msgid "Something still runs in it, and will be ended."
+msgstr "其中仍有程序在运行，它将被终止。"
+
+msgid "Preferences"
+msgstr "首选项"
+
+msgid "Font"
+msgstr "字体"
+
+msgid "Size"
+msgstr "大小"
+
+msgid "Height of a line"
+msgstr "行高"
+
+msgid "Colours of the window"
+msgstr "使用窗口的颜色"
+
+msgid "Bold text is brighter"
+msgstr "粗体文字更亮"
+
+msgid "Copy what is selected at once"
+msgstr "立即复制选中的内容"
+
+msgid "Ask before several lines are pasted"
+msgstr "粘贴多行前先询问"
+
+msgid "Done"
+msgstr "完成"
+
+msgid "The preferences can't be written."
+msgstr "无法保存首选项。"
+
+msgid "Terminal"
+msgstr "终端"
+
+msgid "New window"
+msgstr "新建窗口"
+
+msgid "The program npkterm-ptyexec isn't beside this one."
+msgstr "npkterm-ptyexec 程序不在本程序旁边。"
+
+msgid "The system gives no pseudoterminal."
+msgstr "系统没有提供伪终端。"
+
+msgid "Its arguments and variables are longer than the system allows."
+msgstr "它的参数和变量超过了系统允许的长度。"
+
+msgid "It isn't there, or it can't be run."
+msgstr "它不存在，或者无法运行。"
+
+msgid "The program can't be started."
+msgstr "无法启动该程序。"
+
+msgid "Searching"
+msgstr "正在搜索"
+
+msgid "Open link"
+msgstr "打开链接"
+
+msgid "Copy link address"
+msgstr "复制链接地址"
+
+msgid "Go to this place"
+msgstr "转到此处"
+
+msgid "Copy the last output"
+msgstr "复制上一次的输出"
+
+msgid "Forget what is out of sight"
+msgstr "清除屏幕以外的内容"
+
+msgid "Paste several lines?"
+msgstr "粘贴多行？"
+
+msgid "The program may run each line as soon as it gets it. There is %d line:"
+msgid_plural "The program may run each line as soon as it gets it. There are %d lines:"
+msgstr[0] "程序可能会在收到每一行时立即运行它。共有 %d 行："

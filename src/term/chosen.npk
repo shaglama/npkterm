@@ -1,0 +1,314 @@
+mod:chosen;
+
+// What somebody has chosen: cells, words, lines, a block, or what a command has said. And its text.
+use "../contracts/term_types.npk".*;
+use "../../../npkgui/src/text/utf8.npk".{put_char};
+use "./cold_lines.npk".*;
+use "./lines.npk".*;
+use "./page.npk".*;
+use "./reflow.npk".{end_of_part};
+use "./term_state.npk".*;
+use "./view.npk".*;
+use "./words.npk".*;
+
+// --- Places
+// The row `y` of those that are seen, or the last one
+pub func:seen_row = Anchor(Terminal->:t, int64:y) never fails {
+    Anchor:a = raw first_seen(t);
+    int64:k = raw between(y, 0i64, t.high - 1i64);
+    while (k > 0i64) decreases k { k = k - 1i64; Anchor:b = raw row_after(t, a); if (raw is_nowhere(b)) { break; } a = b; }
+    pass a;
+};
+// The cell `x` of a row, or the end of what is in it where another row of the same line follows
+pub func:in_row = Anchor(Terminal->:t, Anchor:row, int64:x) never fails {
+    int64:cell = row.cell + x;
+    if (row.cold) { PartEnd:e = raw part_end(t, row.line, row.cell); if (!e.last && (cell > e.at)) { cell = e.at; } }
+    pass Anchor{ cold: row.cold, line: row.line, cell: cell };
+};
+// Where its row begins
+func:row_of = Anchor(Terminal->:t, Anchor:a) never fails { pass (raw row_with(t, a)); };
+func:is_same = bool(Anchor:a, Anchor:b) pure never fails { pass (a.cold == b.cold) && (a.line == b.line) && (a.cell == b.cell); };
+// The cell in front of a place: in its row, or the last one of the row above
+func:cell_before = Anchor(Terminal->:t, Anchor:row, Anchor:a) never fails {
+    if (a.cell > row.cell) { pass Anchor{ cold: a.cold, line: a.line, cell: a.cell - 1i64 }; }
+    Anchor:above = raw row_before(t, row);
+    if (raw is_nowhere(above)) { pass a; }
+    Anchor:last = raw in_row(t, above, t.cols);
+    pass Anchor{ cold: last.cold, line: last.line, cell: last.cell - 1i64 };
+};
+
+// --- Words and lines
+// What ends a word: blanks, and the signs of ASCII but for _ - . / ~
+func:kind_of_text = int64(uint32:c) pure never fails {
+    if (c == 32u32) { pass 0i64; }
+    if ((c & CLUSTER) != 0u32) { pass 1i64; }
+    if ((c == 95u32) || (c == 45u32) || (c == 46u32) || (c == 47u32) || (c == 126u32)) { pass 1i64; }
+    bool:sign = ((c >= 33u32) && (c <= 47u32)) || ((c >= 58u32) && (c <= 64u32)) || ((c >= 91u32) && (c <= 96u32)) || ((c >= 123u32) && (c <= 126u32)) || ((c >= 9472u32) && (c <= 9631u32));
+    pass is (sign) : 2i64 : 1i64;
+};
+func:kind_of_cell = int64(fixed TermCell[]:c, int64:i) never fails {
+    // The second half of something wide is a part of it
+    if (((c[i].look & SPACER) != 0u16) && (i > 0i64)) { pass raw kind_of_text(c[i - 1i64].text); }
+    pass raw kind_of_text(c[i].text);
+};
+#[derive(Copy)]
+pub struct:TextRange = { Anchor:from; Anchor:to; };                             // both are in it
+pub func:word_at = TextRange(Terminal->:t, Anchor:a) never fails {
+    WholeLine:w = raw no_line();
+    drop read_whole(t, a, @w);
+    fixed TermCell[]:c = w.cells[0i64...w.cells.count];
+    int64:i = raw cell_of(@w, a);
+    if (i >= c.len) { pass TextRange{ from: a, to: a }; }
+    int64:kind = raw kind_of_cell(c, i);
+    int64:from = i;
+    int64:to = i;
+    if (kind != 2i64) {
+        while (from > 0i64) decreases from { if ((raw kind_of_cell(c, from - 1i64)) != kind) { break; } from = from - 1i64; }
+        while (to + 1i64 < c.len) decreases (c.len - to) { if ((raw kind_of_cell(c, to + 1i64)) != kind) { break; } to = to + 1i64; }
+    }
+    pass TextRange{ from: raw place_of_cell(@w, from), to: raw place_of_cell(@w, to) };
+};
+pub func:line_at = TextRange(Terminal->:t, Anchor:a) never fails {
+    WholeLine:w = raw no_line();
+    drop read_whole(t, a, @w);
+    if (w.parts.count == 0i64) { pass TextRange{ from: a, to: a }; }
+    WholePart:last = w.parts[w.parts.count - 1i64];
+    // Down to the end of its last row, though there may be nothing
+    int64:stop = is (last.from.cold) : (raw part_start(t, last.from.line, last.cells)) + t.cols : t.cols;
+    pass TextRange{ from: raw place_of_cell(@w, 0i64), to: Anchor{ cold: last.from.cold, line: last.from.line, cell: stop - 1i64 } };
+};
+
+// --- Choosing. `half`: twice the column, and one more on the right half of a cell: between two cells is where somebody begins and ends, and words and lines are those that are pointed at
+pub func:choose = NIL(Terminal->:t, ChooseBy:how, int64:half, int64:y) never fails {
+    Anchor:row = raw seen_row(t, y);
+    int64:h = raw between(half, 0i64, (2i64 * t.cols) - 1i64);
+    Anchor:a = raw in_row(t, row, h / 2i64);
+    t.chosen.how = how;
+    t.chosen.turned = false;
+    if (how == ChooseBy.Word) { TextRange:r = raw word_at(t, a); t.chosen.from = r.from; t.chosen.to = r.to; t.chosen.some = true; pass NIL; }
+    if (how == ChooseBy.Line) { TextRange:r = raw line_at(t, a); t.chosen.from = r.from; t.chosen.to = r.to; t.chosen.some = true; pass NIL; }
+    if (how == ChooseBy.Output) { drop choose_output(t, a); pass NIL; }
+    if (how == ChooseBy.Block) { t.chosen.begun = (h + 1i64) / 2i64; t.chosen.some = false; drop choose_rows(t, row, row, t.chosen.begun); pass NIL; }
+    // Nothing yet: `to` is in front of `from`
+    t.chosen.from = raw in_row(t, row, (h + 1i64) / 2i64);
+    t.chosen.to = Anchor{ cold: t.chosen.from.cold, line: t.chosen.from.line, cell: t.chosen.from.cell - 1i64 };
+    t.chosen.some = false;
+    pass NIL;
+};
+// A block: from the row where somebody began to this one, and from the one column to the other
+func:choose_rows = NIL(Terminal->:t, Anchor:begun, Anchor:now, int64:column) never fails {
+    int64:b = t.chosen.begun;
+    t.chosen.turned = raw is_before(now, begun);
+    t.chosen.from = is (t.chosen.turned) : now : begun;
+    Anchor:behind = raw in_row(t, is (t.chosen.turned) : begun : now, t.cols);
+    t.chosen.to = Anchor{ cold: behind.cold, line: behind.line, cell: behind.cell - 1i64 };
+    t.chosen.left = is (column < b) : column : b;
+    t.chosen.right = is (column < b) : b : column;
+    t.chosen.some = column != b;
+    pass NIL;
+};
+func:sooner = Anchor(Anchor:a, Anchor:b) pure never fails { pass is (raw is_before(b, a)) : b : a; };
+func:later = Anchor(Anchor:a, Anchor:b) pure never fails { pass is (raw is_before(a, b)) : b : a; };
+// Somebody has gone on as far as here
+pub func:choose_to = NIL(Terminal->:t, int64:half, int64:y) never fails {
+    Chosen:c = t.chosen;
+    if ((c.how == ChooseBy.Output) || !(raw is_there(t, c.from)) || !(raw is_there(t, c.to))) { pass NIL; }
+    Anchor:row = raw seen_row(t, y);
+    int64:h = raw between(half, 0i64, (2i64 * t.cols) - 1i64);
+    if ((c.how == ChooseBy.Word) || (c.how == ChooseBy.Line)) {
+        Anchor:a = raw in_row(t, row, h / 2i64);
+        Anchor:first = is (c.turned) : c.to : c.from;
+        bool:line = c.how == ChooseBy.Line;
+        TextRange:was = is (line) : raw line_at(t, first) : raw word_at(t, first);
+        TextRange:here = is (line) : raw line_at(t, a) : raw word_at(t, a);
+        t.chosen.turned = raw is_before(here.from, was.from);
+        t.chosen.from = raw sooner(was.from, here.from);
+        t.chosen.to = raw later(was.to, here.to);
+        t.chosen.some = true;
+        pass NIL;
+    }
+    if (c.how == ChooseBy.Block) { drop choose_rows(t, raw row_of(t, is (c.turned) : c.to : c.from), row, (h + 1i64) / 2i64); pass NIL; }
+    Anchor:begun = is (c.turned) : Anchor{ cold: c.to.cold, line: c.to.line, cell: c.to.cell + 1i64 } : c.from;
+    Anchor:now = raw in_row(t, row, (h + 1i64) / 2i64);
+    t.chosen.turned = raw is_before(now, begun);
+    Anchor:from = raw sooner(begun, now);
+    Anchor:behind = raw later(begun, now);
+    t.chosen.some = !(raw is_same(from, behind));
+    t.chosen.from = from;
+    t.chosen.to = Anchor{ cold: behind.cold, line: behind.line, cell: behind.cell - 1i64 };
+    pass NIL;
+};
+pub func:choose_nothing = NIL(Terminal->:t) never fails { t.chosen.some = false; pass NIL; };
+pub func:choose_all = NIL(Terminal->:t) never fails {
+    Page->:p = raw page_of(t);
+    // As far as there's something
+    int64:k = p.count - 1i64;
+    while (k > 0i64) decreases k { int64:row = raw place_in_ring(p, k); int64:n = raw length_of_row(raw cells_in(p, row), p.rows[row].flags); if (n > 0i64) { break; } k = k - 1i64; }
+    t.chosen = NOTHING_CHOSEN;
+    t.chosen.some = true;
+    t.chosen.from = raw oldest_row(t);
+    t.chosen.to = Anchor{ cold: false, line: p.passed + k, cell: t.cols - 1i64 };
+    pass NIL;
+};
+
+// --- What a command has said: from the mark C to the next prompt, or to the mark D
+// The last cell of a row that is a prompt or what somebody has written, or -1
+func:last_written = int64(fixed TermCell[]:c) never fails { int64:i = c.len - 1i64; while (i >= 0i64) decreases i { if ((c[i].look & KINDS) != 0u16) { break; } i = i - 1i64; } pass i; };
+func:first_written = int64(fixed TermCell[]:c) never fails { int64:i = 0i64; while (i < c.len) decreases (c.len - i) { if ((c[i].look & KINDS) != 0u16) { break; } i = i + 1i64; } pass i; };
+func:marks_of = int64(Terminal->:t, Anchor:a) never fails { if (a.cold && (a.cell > 0i64)) { pass 0i64; } pass (raw flags_of(t, a)); };
+// The command that the place `near` belongs to: who points at a prompt, or at what somebody has written there, means what was said then
+pub func:choose_output = NIL(Terminal->:t, Anchor:near) never fails {
+    t.chosen.some = false;
+    t.chosen.how = ChooseBy.Output;
+    Anchor:a = raw row_of(t, near);
+    bool:down = false;
+    int64:f = raw marks_of(t, a);
+    if ((f & ROW_PROMPT) != 0i64) {
+        List<TermCell>:here = raw list_init::<TermCell>(t.cols);
+        drop put_row(t, a, @here);
+        if (near.cell - a.cell >= (raw first_written(here[0i64...here.count]))) { if (((f & ROW_OUTPUT) != 0i64) && ((f & ROW_DONE) == 0i64)) { drop output_from(t, a); pass NIL; } down = true; }
+        else if ((f & ROW_OUTPUT) != 0i64) { drop output_from(t, a); pass NIL; }
+        else { a = raw row_before(t, a); }
+    }
+    while (!(raw is_nowhere(a))) unbounded {
+        if (down) { a = raw row_after(t, a); if (raw is_nowhere(a)) { pass NIL; } }
+        f = raw marks_of(t, a);
+        // Going up, a mark beside a prompt is that of the command before
+        if (((f & ROW_OUTPUT) != 0i64) && (down || ((f & ROW_PROMPT) == 0i64) || ((f & ROW_DONE) == 0i64))) { drop output_from(t, a); pass NIL; }
+        if ((f & ROW_PROMPT) != 0i64) { if (down) { pass NIL; } down = true; continue; }
+        if (!down) { a = raw row_before(t, a); }
+    }
+    pass NIL;
+};
+// From the row with the mark C on
+func:output_from = NIL(Terminal->:t, Anchor:start) never fails {
+    Anchor:a = start;
+    t.chosen.how = ChooseBy.Output;
+    t.chosen.turned = false;
+    List<TermCell>:cells = raw list_init::<TermCell>(t.cols);
+    drop put_row(t, a, @cells);
+    // Where the next prompt is in the same row, the command has said only what stands before that, and mostly nothing
+    if (((raw marks_of(t, a)) & (ROW_PROMPT | ROW_DONE)) == (ROW_PROMPT | ROW_DONE)) {
+        int64:n = raw first_written(cells[0i64...cells.count]);
+        bool:nothing = raw is_paper(cells[0i64...n]);
+        // It can be several rows long, for they are one line
+        while (n == cells.count) unbounded {
+            Anchor:b = raw row_after(t, a);
+            if (raw is_nowhere(b)) { break; }
+            if (b.cold && (b.cell == 0i64)) { break; }
+            if (!b.cold) { if (((raw marks_of(t, b)) & ROW_MARKS) != 0i64) { break; } }
+            a = b;
+            drop list_clear(@cells);
+            drop put_row(t, a, @cells);
+            n = raw first_written(cells[0i64...cells.count]);
+            nothing = nothing && (raw is_paper(cells[0i64...n]));
+        }
+        if (nothing) { t.chosen.some = false; pass NIL; }
+        t.chosen.from = start;
+        t.chosen.to = raw in_row(t, a, n - 1i64);
+        t.chosen.some = true;
+        pass NIL;
+    }
+    int64:first = (raw last_written(cells[0i64...cells.count])) + 1i64;
+    Anchor:from = raw in_row(t, a, is (first >= t.cols) : t.cols - 1i64 : first);
+    Anchor:to = raw in_row(t, a, t.cols - 1i64);
+    while (true) unbounded {
+        Anchor:b = raw row_after(t, a);
+        if (raw is_nowhere(b)) { break; }
+        int64:f = raw marks_of(t, b);
+        if ((f & (ROW_PROMPT | ROW_DONE)) != 0i64) {
+            // A last line without a newline stands in front of the prompt
+            drop list_clear(@cells);
+            drop put_row(t, b, @cells);
+            int64:n = raw first_written(cells[0i64...cells.count]);
+            if ((n > 0i64) && !(raw is_paper(cells[0i64...n]))) { to = raw in_row(t, b, n - 1i64); }
+            break;
+        }
+        Page->:p = raw page_of(t);
+        // And what is still running ends where the cursor is
+        if (!b.cold && (b.line > p.passed + (p.count - p.high) + t.at.y)) { break; }
+        a = b;
+        to = raw in_row(t, a, t.cols - 1i64);
+    }
+    t.chosen.from = from;
+    t.chosen.to = to;
+    t.chosen.some = true;
+    pass NIL;
+};
+// That of the last command that has ended or still runs. Whether there is one
+pub func:choose_last_output = bool(Terminal->:t) never fails {
+    if (t.alternate) { pass false; }
+    Anchor:a = raw screen_top(t);
+    int64:k = t.at.y;
+    while (k > 0i64) decreases k { k = k - 1i64; a = raw row_after(t, a); }
+    while (true) unbounded {
+        if (((raw flags_of(t, a)) & ROW_OUTPUT) != 0i64) { drop output_from(t, a); pass t.chosen.some; }
+        // A whole line at a time where there are many
+        a = is (a.cold) : Anchor{ cold: true, line: a.line - 1i64, cell: 0i64 } : raw row_before(t, a);
+        if ((raw is_nowhere(a)) || (a.cold && (a.line < t.cold.first))) { pass false; }
+        a.cell = 0i64;
+    }
+    pass false;
+};
+
+// --- What is seen of it: the columns of a row that are chosen, from `from` to before `to`
+#[derive(Copy)]
+pub struct:Columns = { int64:from; int64:to; };
+pub func:chosen_in_row = Columns(Terminal->:t, Anchor:row) never fails {
+    Chosen:c = t.chosen;
+    if (!c.some) { pass Columns{ from: 0i64, to: 0i64 }; }
+    Columns:k = raw columns_between(t, row, c.from, c.to);
+    pass is ((c.how == ChooseBy.Block) && (k.to > k.from)) : Columns{ from: c.left, to: raw between(c.right, 0i64, t.cols) } : k;
+};
+// Those of everything from one place to another, and both of them are in it
+pub func:columns_between = Columns(Terminal->:t, Anchor:row, Anchor:first, Anchor:last) never fails {
+    if (raw is_before(last, row)) { pass Columns{ from: 0i64, to: 0i64 }; }
+    bool:ends = true;
+    int64:stop = t.cols;
+    if (row.cold) { PartEnd:e = raw part_end(t, row.line, row.cell); ends = e.last; if (!ends) { stop = e.at - row.cell; } }
+    Anchor:behind = Anchor{ cold: row.cold, line: row.line, cell: row.cell + (is (ends) : 1048576i64 : stop) };
+    if (!(raw is_before(first, behind))) { pass Columns{ from: 0i64, to: 0i64 }; }
+    int64:from = is (raw is_before(first, row)) : 0i64 : first.cell - row.cell;
+    int64:to = is (raw is_before(last, behind)) : last.cell + 1i64 - row.cell : t.cols;
+    pass Columns{ from: raw between(from, 0i64, t.cols), to: raw between(to, 0i64, t.cols) };
+};
+
+// --- Its text
+pub func:add_cell_text = NIL(Terminal->:t, TermCell:c, List<uint8>->:out) never fails {
+    if ((c.look & SPACER) != 0u16) { pass NIL; }
+    if ((c.text & CLUSTER) == 0u32) { drop put_char(out, c.text); pass NIL; }
+    uint32[]:k = raw cluster(@t.words, (c.text & ~CLUSTER) => int64);
+    int64:i = 0i64;
+    while (i < k.len) decreases (k.len - i) { drop put_char(out, k[i]); i = i + 1i64; }
+    pass NIL;
+};
+func:without_spaces = NIL(List<uint8>->:out, int64:from) never fails { int64:n = out.count; while (n > from) decreases n { if ((<-out)[n - 1i64] != 32u8) { break; } n = n - 1i64; } drop list_truncate(out, n); pass NIL; };
+// Rows of one line are one line, blanks at the end of a line aren't there, and no more than `most` bytes come. A block has a newline behind each row
+pub func:chosen_text = NIL(Terminal->:t, List<uint8>->:out, int64:most) never fails {
+    if (!t.chosen.some) { pass NIL; }
+    bool:block = t.chosen.how == ChooseBy.Block;
+    Anchor:row = raw row_of(t, t.chosen.from);
+    Anchor:last = raw row_of(t, t.chosen.to);
+    List<TermCell>:cells = raw list_init::<TermCell>(t.cols);
+    int64:line = out.count;
+    while (out.count < most) unbounded {
+        Columns:c = raw chosen_in_row(t, row);
+        drop list_clear(@cells);
+        drop put_row(t, row, @cells);
+        int64:i = c.from;
+        while (i < c.to) decreases (c.to - i) { drop add_cell_text(t, cells[i], out); i = i + 1i64; }
+        bool:over = raw is_same(row, last);
+        bool:goes_on = false;
+        if (row.cold) { goes_on = !(raw part_end(t, row.line, row.cell)).last || (raw is_open(t, row.line)); } else { goes_on = ((raw flags_of(t, row)) & ROW_GOES_ON) != 0i64; }
+        // Blanks that somebody has chosen in front of something else stay
+        bool:more = false;
+        i = c.to;
+        while (i < cells.count) decreases (cells.count - i) { if (cells[i].text != 32u32) { more = true; break; } i = i + 1i64; }
+        if (block || (!goes_on && !more)) { drop without_spaces(out, line); }
+        if (block || (!goes_on && !over)) { drop list_push(out, 10u8); line = out.count; }
+        if (over) { break; }
+        row = raw row_after(t, row);
+        if (raw is_nowhere(row)) { break; }
+    }
+    pass NIL;
+};

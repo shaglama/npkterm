@@ -1,0 +1,152 @@
+mod:edit;
+
+// Moving the cursor, and taking things away.
+use "../contracts/term_types.npk".*;
+use "../protocols/term_pictures.npk".{clear_rows_of};
+use "./cold_lines.npk".*;
+use "./page.npk".*;
+use "./print.npk".*;
+use "./term_state.npk".*;
+
+// --- The cursor. Each of these ends what was waiting for the next row
+pub func:go_to = NIL(Terminal->:t, int64:x, int64:y) never fails {
+    drop moved(t);
+    t.at.x = raw between(x, 0i64, t.cols - 1i64);
+    t.at.y = raw between(y, 0i64, t.high - 1i64);
+    pass NIL;
+};
+// A place as programs say it: from the first row that scrolls where origin mode is on, and never outside of them then
+pub func:go_to_place = NIL(Terminal->:t, int64:x, int64:y) never fails {
+    if (!t.at.origin) { drop go_to(t, x, y); pass NIL; }
+    drop go_to(t, x, raw between(t.top + y, t.top, t.bottom));
+    pass NIL;
+};
+pub func:go_up = NIL(Terminal->:t, int64:n) never fails { int64:stop = is (t.at.y >= t.top) : t.top : 0i64; drop go_to(t, t.at.x, is (t.at.y - n < stop) : stop : t.at.y - n); pass NIL; };
+pub func:go_deeper = NIL(Terminal->:t, int64:n) never fails { int64:stop = is (t.at.y <= t.bottom) : t.bottom : t.high - 1i64; drop go_to(t, t.at.x, is (t.at.y + n > stop) : stop : t.at.y + n); pass NIL; };
+pub func:go_across = NIL(Terminal->:t, int64:by) never fails { drop go_to(t, t.at.x + by, t.at.y); pass NIL; };
+pub func:go_to_tab = NIL(Terminal->:t, int64:n) never fails {
+    // A row that is full stays full
+    if (t.at.waits) { pass NIL; }
+    int64:x = t.at.x;
+    int64:left = n;
+    while ((left > 0i64) && (x < t.cols - 1i64)) decreases (t.cols - x) { x = x + 1i64; if (t.tabs[x]) { left = left - 1i64; } }
+    drop go_to(t, x, t.at.y);
+    pass NIL;
+};
+pub func:go_back_to_tab = NIL(Terminal->:t, int64:n) never fails {
+    int64:x = t.at.x;
+    int64:left = n;
+    while ((left > 0i64) && (x > 0i64)) decreases x { x = x - 1i64; if (t.tabs[x]) { left = left - 1i64; } }
+    drop go_to(t, x, t.at.y);
+    pass NIL;
+};
+// RI: up, and where that can't be, what scrolls goes down
+pub func:line_up = NIL(Terminal->:t) never fails {
+    if (t.at.y == t.top) { int64:x = t.at.x; drop turn_region(t, t.top, t.bottom, 1i64, false); drop go_to(t, x, t.at.y); pass NIL; }
+    drop go_to(t, t.at.x, t.at.y - 1i64);
+    pass NIL;
+};
+pub func:keep_cursor = NIL(Terminal->:t) never fails { if (t.alternate) { t.kept_other = t.at; } else { t.kept = t.at; } pass NIL; };
+pub func:recall_cursor = NIL(Terminal->:t) never fails {
+    uint16:kind = t.at.pen.look & KINDS;
+    drop moved(t);
+    t.at = is (t.alternate) : t.kept_other : t.kept;
+    t.at.pen.look = (t.at.pen.look & ~KINDS) | kind;
+    // The screen may have become smaller
+    t.at.x = raw between(t.at.x, 0i64, t.cols - 1i64);
+    t.at.y = raw between(t.at.y, 0i64, t.high - 1i64);
+    pass NIL;
+};
+
+// --- Taking away
+// From x0 to x1 in one row
+pub func:erase = NIL(Terminal->:t, int64:y, int64:x0, int64:x1) never fails {
+    if (x1 <= x0) { pass NIL; }
+    Page->:p = raw page_of(t);
+    int64:row = raw screen_row(p, y);
+    int64:slot = p.rows[row].slot;
+    TermCell:e = raw eraser(t);
+    drop cut_wide(raw cells_in(p, row), x0, x1, e);
+    if ((x1 >= t.cols) && (e.paper == USUAL)) {
+        // Everything from x0 on is blank now, and most of it was
+        int64:used = p.rows[row].used;
+        if (used > x0) { drop fill(p.cells[slot + x0...slot + used], e); }
+        drop mark_written(t, row, 0i64);
+        if (used > x0) { p.rows[row].used = x0; }
+    }
+    else { drop fill(p.cells[slot + x0...slot + x1], e); drop mark_row(t, row); }
+    if (x1 >= t.cols) { p.rows[row].flags = p.rows[row].flags & ~ROW_GOES_ON; }
+    if ((x0 == 0i64) && (x1 >= t.cols)) { p.rows[row].flags = 0i64; drop part_from_above(t, y); }
+    drop touch(t, y, x0, x1);
+    pass NIL;
+};
+pub func:erase_rows = NIL(Terminal->:t, int64:y0, int64:y1) never fails { int64:y = y0; while (y < y1) decreases (y1 - y) { drop erase(t, y, 0i64, t.cols); y = y + 1i64; } pass NIL; };
+pub func:erase_in_row = NIL(Terminal->:t, int64:how) never fails {
+    if (how == 0i64) { drop erase(t, t.at.y, t.at.x, t.cols); }
+    else if (how == 1i64) { drop erase(t, t.at.y, 0i64, t.at.x + 1i64); }
+    else if (how == 2i64) { drop erase(t, t.at.y, 0i64, t.cols); }
+    else { pass NIL; }
+    drop moved(t);
+    pass NIL;
+};
+// The rows that have left the screen are forgotten
+pub func:forget_above = NIL(Terminal->:t) never fails {
+    drop forget_lines(@t.cold);
+    t.seen_line = -1i64;
+    int64:above = t.main.count - t.high;
+    t.main.first = raw place_in_ring(@t.main, above);
+    t.main.count = t.high;
+    t.main.passed = t.main.passed + above;
+    drop clear_rows_of(@t.pictures, 0i64, t.main.passed - 1i64);
+    if (t.chosen.some) { if (t.chosen.from.cold || t.chosen.to.cold || (t.chosen.from.line < t.main.passed) || (t.chosen.to.line < t.main.passed)) { t.chosen.some = false; } }
+    t.view = NOWHERE;
+    pass NIL;
+};
+pub func:erase_in_screen = NIL(Terminal->:t, int64:how) never fails {
+    if (how == 0i64) { drop erase(t, t.at.y, t.at.x, t.cols); drop erase_rows(t, t.at.y + 1i64, t.high); }
+    else if (how == 1i64) { drop erase_rows(t, 0i64, t.at.y); drop erase(t, t.at.y, 0i64, t.at.x + 1i64); }
+    else if (how == 2i64) { drop erase_rows(t, 0i64, t.high); Page->:p = raw page_of(t); int64:top = p.passed + (p.count - p.high); drop clear_rows_of(@t.pictures, top, top + t.high - 1i64); }
+    else if (how == 3i64) { if (!t.alternate) { drop forget_above(t); } }
+    else { pass NIL; }
+    drop moved(t);
+    pass NIL;
+};
+// The cells behind the cursor go to the right, or to the left
+pub func:insert_cells = NIL(Terminal->:t, int64:n) never fails {
+    Page->:p = raw page_of(t);
+    int64:row = raw screen_row(p, t.at.y);
+    int64:x = t.at.x;
+    int64:by = raw between(n, 0i64, t.cols - x);
+    TermCell:e = raw eraser(t);
+    drop push_right(raw cells_in(p, row), x, by, e);
+    drop mark_row(t, row);
+    p.rows[row].flags = p.rows[row].flags & ~ROW_GOES_ON;
+    drop touch(t, t.at.y, x, t.cols);
+    drop moved(t);
+    pass NIL;
+};
+pub func:take_cells = NIL(Terminal->:t, int64:n) never fails {
+    Page->:p = raw page_of(t);
+    int64:row = raw screen_row(p, t.at.y);
+    int64:slot = p.rows[row].slot;
+    int64:x = t.at.x;
+    int64:by = raw between(n, 0i64, t.cols - x);
+    TermCell:e = raw eraser(t);
+    drop cut_wide(raw cells_in(p, row), x, x + by, e);
+    if (raw is_filler(raw cells_in(p, row), t.cols - 1i64)) { p.cells[slot + t.cols - 1i64] = e; }
+    int64:i = x;
+    while (i + by < t.cols) decreases (t.cols - i) { p.cells[slot + i] = p.cells[slot + i + by]; i = i + 1i64; }
+    drop fill(p.cells[slot + t.cols - by...slot + t.cols], e);
+    drop mark_row(t, row);
+    p.rows[row].flags = p.rows[row].flags & ~ROW_GOES_ON;
+    drop touch(t, t.at.y, x, t.cols);
+    drop moved(t);
+    pass NIL;
+};
+pub func:insert_rows = NIL(Terminal->:t, int64:n, bool:more) never fails {
+    if ((t.at.y < t.top) || (t.at.y > t.bottom)) { pass NIL; }
+    drop turn_region(t, t.at.y, t.bottom, n, !more);
+    if (!more) { drop end_row(t, t.bottom - (raw between(n, 0i64, t.bottom - t.at.y + 1i64))); }
+    drop go_to(t, 0i64, t.at.y);
+    pass NIL;
+};

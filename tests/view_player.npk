@@ -1,0 +1,212 @@
+mod:view_player;
+
+// A terminal in a window that isn't there: each case is a step, and what the window shows, what goes to the program and what a screen reader is told come back.
+use "../../npkgui/src/app/program.npk".{Program, take_events};
+use "../../npkgui/src/system/os_files.npk".{add_all, WholeFile};
+use "../../npkgui/src/ui/theme.npk".{ThemeKind};
+use "../../npkgui/src/ui/ui_paint.npk".{paint_ui};
+use "../../npkgui/src/ui/access_tree.npk".{AccessNode, role_name};
+use "../../npkgui/src/api/npkgui_api.npk".*;
+use "../../npktest-ui/src/contracts/test_errors.npk".*;
+use "../../npktest-ui/src/contracts/test_types.npk".*;
+use "../../npktest-ui/src/harness/pump.npk".{pump, pump_us};
+use "../../npktest-ui/src/harness/steps.npk".{begin, view_again, perform, hear};
+use "../../npktest-ui/src/harness/tester.npk".{Tester, Stage, new_stage, on_stage, look_around};
+use "../../npkrender-scene/src/contracts/geometry.npk".{PixelBox};
+use "../../npkrender-scene/src/scene/scene_builder.npk".{new_scene};
+use "../../npkrender-scene/src/contracts/scene.npk".{Scene};
+use "../src/contracts/term_types.npk".{TermEvent, TermEventKind, TermLimits};
+use "../src/term/terminal.npk".{feed_terminal};
+use "../src/term/term_state.npk".{Terminal, new_terminal, event_text};
+use "../src/term/search.npk".{begin_search};
+use "../src/widget/terminal_pane.npk".*;
+use "../src/widget/terminal_view.npk".*;
+use "./batch.npk".*;
+
+struct:Room = { Terminal:term; TermPane:p; List<uint8>:out; bool:begun; bool:beside; int64:views; int64:resized; };
+impl:Room:Program = {
+    func:view = NIL(Room->:self, Ui->:ui) never fails {
+        drop fill_column(ui, 0i64);
+            if (self.beside) { discard(raw button(ui, "Beside")); }
+            TermUsed:u = raw terminal_pane(ui, "Terminal", @self.p, @self.term, @self.out);
+            if (raw open_pane_menu(ui, @self.p, @self.term)) { drop close_menu(ui); }
+            if (u.resized) { self.resized = self.resized + 1i64; }
+            if (!self.begun) { self.begun = true; ui.focus = u.key; ui.again = true; }
+        drop close_box(ui);
+        self.views = self.views + 1i64;
+        pass NIL;
+    };
+};
+func:put_n = NIL(List<uint8>->:o, int64:v, int64:bytes) never fails { int64:i = 0i64; while (i < bytes) decreases (bytes - i) { drop list_push(o, ((v >> (8i64 * i)) & 255i64) =>! uint8); i = i + 1i64; } pass NIL; };
+
+// Keys with everything that a keyboard says of them: the harness doesn't know of the locks
+func:press = NIL(Tester->:t, Room->:p, Case->:c, fixed uint8[]:text) never fails {
+    UiEvent:e = raw ui_event(is (c.n[0i64] == 41i64) : UiEventKind.KeyUp : UiEventKind.KeyDown);
+    e.time_ns = t.ui.now;
+    e.x = t.ui.pointer_x; e.y = t.ui.pointer_y;
+    e.key = c.n[1i64]; e.bare_key = c.n[2i64]; e.base_key = c.n[3i64]; e.mods = c.n[4i64] & MOD_ALL; e.repeat = (c.n[4i64] & 256i64) != 0i64; e.locks = c.n[5i64];
+    drop put_event(@t.queue, e, text);
+    drop take_events(p, @t.ui, @t.queue);
+    drop hear(t, p);
+    t.dirty = true;
+    pass NIL;
+};
+// What a screen reader hears of the terminal: its role, name and value, and where the caret is in that
+func:tell = NIL(Tester->:t, Answers->:out) never fails {
+    drop look_around(t);
+    int64:i = 0i64;
+    while (i < t.tree.count) decreases (t.tree.count - i) {
+        UiNode:n = t.ui.nodes[t.tree[i].node];
+        i = i + 1i64;
+        if (n.role != Role.Terminal) { continue; }
+        List<uint8>:b = raw list_init::<uint8>(1024i64);
+        drop put_n(@b, n.name_to - n.name_from, 4i64);
+        drop add_all(@b, t.ui.words[n.name_from...n.name_to]);
+        drop add_all(@b, t.ui.words[n.value_from...n.value_to]);
+        drop answer(out, 1i64, n.place_in, n.of_all, n.number, b[0i64...b.count]);
+        pass NIL;
+    }
+    drop answer(out, 0i64, 0i64, 0i64, 0i64, string_bytes(""));
+    pass NIL;
+};
+func:wish_number = int64(WishKind:k) pure never fails {
+    pick (k) { (WishKind.Copy) { pass 1i64; }, (WishKind.Paste) { pass 2i64; }, (WishKind.CopyChosen) { pass 3i64; }, (WishKind.PasteChosen) { pass 4i64; }, (WishKind.OpenLink) { pass 5i64; }, (WishKind.Title) { pass 6i64; }, (*) { pass 0i64; } }
+};
+// What the window wishes for, one after another: the kind, a number, and the bytes
+func:say_wishes = NIL(Tester->:t, Answers->:out) never fails {
+    List<uint8>:b = raw list_init::<uint8>(256i64);
+    int64:i = 0i64;
+    while (i < t.heard.count) decreases (t.heard.count - i) {
+        int64:kind = raw wish_number(t.heard[i].kind);
+        drop put_n(@b, kind, 4i64);
+        drop put_n(@b, t.heard[i].to - t.heard[i].from, 4i64);
+        drop add_all(@b, t.heard_bytes[t.heard[i].from...t.heard[i].to]);
+        i = i + 1i64;
+    }
+    drop answer(out, t.heard.count, 0i64, 0i64, 0i64, b[0i64...b.count]);
+    drop list_clear(@t.heard);
+    drop list_clear(@t.heard_bytes);
+    pass NIL;
+};
+func:event_number = int64(TermEventKind:k) pure never fails {
+    pick (k) { (TermEventKind.Title) { pass 0i64; }, (TermEventKind.Bell) { pass 1i64; }, (TermEventKind.Folder) { pass 2i64; }, (TermEventKind.Copy) { pass 3i64; }, (TermEventKind.Ask) { pass 4i64; }, (TermEventKind.Link) { pass 5i64; }, (TermEventKind.Source) { pass 6i64; }, (TermEventKind.Done) { pass 7i64; }, (*) { pass 8i64; } }
+};
+// What the terminal tells its host: the kind and its number
+func:say_events = NIL(Terminal->:t, TermView->:v, Answers->:out) never fails {
+    List<uint8>:b = raw list_init::<uint8>(256i64);
+    int64:i = 0i64;
+    while (i < t.events.count) decreases (t.events.count - i) { TermEvent:e = t.events[i]; drop put_n(@b, raw event_number(e.kind), 4i64); drop put_n(@b, e.a, 8i64); drop put_n(@b, e.to - e.from, 4i64); drop add_all(@b, raw event_text(t, e)); i = i + 1i64; }
+    drop answer(out, t.events.count, 0i64, 0i64, 0i64, b[0i64...b.count]);
+    drop events_are_done(v, t);
+    pass NIL;
+};
+// What is different in the last picture from the one before: how many boxes and pixels, and where
+func:say_damage = NIL(Tester->:t, Answers->:out) never fails {
+    List<uint8>:b = raw list_init::<uint8>(64i64);
+    int64:pixels = 0i64;
+    int64:i = 0i64;
+    while (i < t.renderers[0i64].damage.count) decreases (t.renderers[0i64].damage.count - i) {
+        PixelBox:x = t.renderers[0i64].damage[i];
+        pixels = pixels + ((x.x1 - x.x0) * (x.y1 - x.y0));
+        drop put_n(@b, x.x0, 8i64); drop put_n(@b, x.y0, 8i64); drop put_n(@b, x.x1, 8i64); drop put_n(@b, x.y1, 8i64);
+        i = i + 1i64;
+    }
+    drop answer(out, t.renderers[0i64].damage.count, pixels, 0i64, 0i64, b[0i64...b.count]);
+    pass NIL;
+};
+func:less_of = int64(int64:a, int64:b) pure never fails { pass is (a < b) : a : b; };
+// How long it takes to describe the window again after one letter, and to write down what has to be drawn: the best of `n`, in nanoseconds
+func:time_letters = NIL(Tester->:t, Room->:p, int64:n, Answers->:out) never fails {
+    Scene:s = raw new_scene();
+    uint8[4]:letter = [120u8, 8u8, 32u8, 8u8];
+    int64:describing = 9223372036854775807i64;
+    int64:painting = 9223372036854775807i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if ((i & 1i64) == 0i64) { drop feed_terminal(@p.term, letter[0i64...1i64]); } else { drop feed_terminal(@p.term, letter[1i64...4i64]); }
+        int64:a = mono_now();
+        drop view_again(t, p);
+        int64:b = mono_now();
+        drop paint_ui(@t.ui, @s, t.wide, t.high);
+        int64:c = mono_now();
+        describing = raw less_of(describing, b - a);
+        painting = raw less_of(painting, c - b);
+        i = i + 1i64;
+    }
+    drop answer(out, describing, painting, 0i64, 0i64, string_bytes(""));
+    pass NIL;
+};
+async func:play_it = NIL(Tester->:t, Room->:p, fixed uint8[]:file, int64:first, Answers->:out) {
+    int64:at = first;
+    while (at + CASE_HEAD <= file.len) decreases (file.len - at) {
+        Case:c = raw case_at(file, at);
+        at = c.to;
+        fixed uint8[]:text = file[c.from...c.to];
+        int64:what = c.n[0i64];
+        if (what == 0i64) { drop feed_terminal(@p.term, text); drop view_again(t, p); }
+        else if (what < 40i64) {
+            UiStep:s = raw plain_step(what);
+            s.x = c.n[1i64]; s.y = c.n[2i64]; s.a = c.n[3i64]; s.b = c.n[4i64]; s.c = c.n[5i64];
+            drop perform(t, p, s, text);
+        }
+        else if (what < 42i64) { drop press(t, p, @c, text); }
+        else if (what == 50i64) { relay (await pump_us(t, p, c.n[1i64])); }
+        else if (what == 51i64) { if (c.n[1i64] == 1i64) { relay (await pump(t, p)); } drop answer(out, t.wide, t.high, t.frames, 0i64, t.pixels[0i64...4i64 * (t.wide * t.high)]); continue; }
+        else if (what == 52i64) { drop answer(out, p.p.view.rows.made, p.p.view.font.shaped, p.p.view.frames_held, p.resized, p.out[0i64...p.out.count]); drop list_clear(@p.out); continue; }
+        else if (what == 53i64) { drop tell(t, out); continue; }
+        else if (what == 54i64) { drop say_wishes(t, out); continue; }
+        else if (what == 55i64) {
+            List<uint8>:b = raw list_init::<uint8>(128i64);
+            drop put_n(@b, p.p.view.scroll, 8i64); drop put_n(@b, p.p.view.most, 8i64); drop put_n(@b, p.p.view.into, 8i64); drop put_n(@b, p.p.view.asked.count, 8i64); drop put_n(@b, t.frames, 8i64); drop put_n(@b, p.views, 8i64);
+            drop put_n(@b, is (t.ui.pointer == Pointer.Hand) : 2i64 : (is (t.ui.pointer == Pointer.Text) : 1i64 : 0i64), 8i64);
+            // Where what an input method offers should be
+            drop put_n(@b, is (t.ui.typing) : 1i64 : 0i64, 8i64); drop put_n(@b, t.ui.caret.x0, 8i64); drop put_n(@b, t.ui.caret.y0, 8i64); drop put_n(@b, t.ui.caret.x1, 8i64); drop put_n(@b, t.ui.caret.y1, 8i64);
+            drop answer(out, p.term.cols, p.term.high, p.p.view.font.width, p.p.view.font.height, b[0i64...b.count]);
+            continue;
+        }
+        else if (what == 56i64) { drop say_events(@p.term, @p.p.view, out); continue; }
+        else if (what == 57i64) { p.p.view.wants.size = c.n[1i64]; p.p.view.wants.leading = c.n[2i64]; p.p.view.wants.margin = c.n[3i64]; p.p.view.wants.copies = (c.n[4i64] & 1i64) != 0i64; p.p.view.wants.asks = (c.n[4i64] & 2i64) != 0i64; p.p.view.wants.own_colors = (c.n[4i64] & 4i64) != 0i64; p.p.view.wants.bold_is_bright = (c.n[4i64] & 8i64) != 0i64; p.beside = (c.n[4i64] & 16i64) != 0i64; if (text.len > 0i64) { string:w = string_concat(string_from_bytes(text.ptr, text.len), ""); p.p.view.wants.families = move(w); } drop view_again(t, p); }
+        else if (what == 58i64) { drop begin_search(@p.term, @p.p.view.search, text); drop view_again(t, p); }
+        else if (what == 59i64) { drop answer_paste(@p.p.view, @p.term, c.n[1i64] == 1i64, @p.out); drop view_again(t, p); }
+        else if (what == 60i64) { t.ui.focus = is (c.n[1i64] == 1i64) : p.p.view.key : 0i64; drop view_again(t, p); }
+        else if (what == 61i64) { drop say_damage(t, out); continue; }
+        else if (what == 62i64) { drop time_letters(t, p, c.n[1i64], out); continue; }
+        drop answer(out, 0i64, 0i64, 0i64, 0i64, string_bytes(""));
+    }
+    pass NIL;
+};
+async func:play_all = NIL(Tester->:t, Room->:p, fixed uint8[]:file, int64:first) {
+    Answers:out = raw no_answers();
+    drop begin(t, p);
+    Result<NIL>:e = await play_it(t, p, file, first, @out);
+    drop say_out(@out);
+    relay e;
+    pass NIL;
+};
+async func:main = int32(cstring[]:argv) {
+    WholeFile:f = raw load_cases(argv);
+    if (!f.good) { exit 2i32; }
+    // The first case says how large the window is, and how much text is kept
+    Case:c = raw case_at(f.bytes[0i64...f.bytes.len], 0i64);
+    StageConfig:k = raw stage_config(c.n[0i64], c.n[1i64]);
+    k.scale_120 = c.n[2i64];
+    k.rules = false;
+    k.theme = is ((c.n[3i64] & 1i64) != 0i64) : ThemeKind.Light : ThemeKind.Dark;
+    Stage:g = raw new_stage(k);
+    Tester->:t = raw on_stage(@g);
+    Room:p = Room{ term: raw new_terminal(80i64, 24i64, TermLimits{ hot_rows: c.n[4i64], cold_lines: c.n[5i64], cold_bytes: 67108864i64, picture_bytes: 67108864i64 }), p: raw new_term_pane(raw usual_settings()), out: raw list_init::<uint8>(256i64), begun: false, beside: false, views: 0i64, resized: 0i64 };
+    Result<NIL>:e = await play_all(t, @p, f.bytes[0i64...f.bytes.len], c.to);
+    exit is (e.is_error) : 3i32 : 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (ETuiExpected, ETuiNotFound, ETuiAmbiguous, ETuiCovered, ETuiClockRange, ETuiSettleTimeout, ETuiTaskRunaway, ETuiViolation, ETuiWaiver, ETuiGoldenMismatch, ETuiGoldenMissing, ETuiPath, ETuiFontSetMismatch, ETuiScenario, ETuiRenderer, ETuiReplayDamaged, ETuiReplayVersion, ETuiReplayDiverged, ETuiSkipped) { exit 70i32; },
+        (EShdKernelSpan, CastRange) { exit 89i32; },
+        (OutOfBounds, IntOverflow, DivByZero, DivOverflow, ShiftRange, LimitViolated, DecreasesViolated, HeapOom, HeapBadRequest, StackExhausted, MachineFault, Unreachable, WildLeak, DriverLeak) { exit 90i32; },
+        (ShapeStaleHandle, ShapeBadRange, ShapeNoSlot, ShapeBadFont, ShapeTooLarge, BidiParaTooLong, BidiNoSlot, BidiStaleHandle, BidiBadRange) { exit 91i32; },
+        (EGpuUnsupported, EGpuLost, EGpuRefused, EGpuOutOfMemory, EVkUnsupported, EVkDeviceLost, EVkOutOfMemory, EVkFailed, EVkContextLost, EVkBadUse, EVkBadPipeline) { exit 92i32; },
+        (EDriverSpawn, EDriverFault, EDriverDeadline, EDriverProtocol, EDriverError, EBridgePoisoned, ERingFull, EShmCreate, EShmSeal, EShmMap, BadPath, DeadlineExceeded) { exit 93i32; },
+        (EBusAddress, EBusAddressTooLong, EBusBadUse, EBusDisconnected, EBusNoBus, EBusPortalUnavailable, EBusSendQueueFull, EBusTooManyPending, EBusTooManyRules, EProcArgs, EProcSpawn, EProcDeadline, EProcWait) { exit 94i32; },
+        (*) { exit 99i32; }
+    }
+};

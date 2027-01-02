@@ -1,0 +1,296 @@
+mod:print;
+
+// Writing characters, and everything that makes the screen scroll.
+use "../../../npkgui/src/text/segmenter.npk".{GraphemeStep, grapheme_step, NO_GRAPHEME};
+use "../contracts/term_types.npk".*;
+use "../protocols/term_pictures.npk".{move_placed, hold_placed};
+use "./cold_lines.npk".*;
+use "./page.npk".*;
+use "./term_state.npk".*;
+use "./width_table.npk".{cells_of, CAN_BE_PICTURE};
+use "./words.npk".*;
+
+fixed int64:AFTER_ASCII = 0i64;                 // what grapheme_step says behind a letter
+
+// --- Rows
+// What is chosen in the rows from y0 to y1 isn't there any more
+pub func:touch_rows = NIL(Terminal->:t, int64:y0, int64:y1) never fails { int64:y = y0; while ((y <= y1) && t.chosen.some) decreases (y1 - y + 1i64) { drop touch(t, y, 0i64, t.cols); y = y + 1i64; } pass NIL; };
+// The text of the row above isn't the beginning of this one any more
+pub func:part_from_above = NIL(Terminal->:t, int64:y) never fails {
+    Page->:p = raw page_of(t);
+    int64:k = (p.count - p.high) + y - 1i64;
+    if (k >= 0i64) { int64:row = raw place_in_ring(p, k); p.rows[row].flags = p.rows[row].flags & ~ROW_GOES_ON; }
+    else if (!t.alternate && t.cold.unfinished) { drop end_line(@t.cold, @t.words); }
+    pass NIL;
+};
+// The text of this row ends with it
+pub func:end_row = NIL(Terminal->:t, int64:y) never fails { if (y < 0i64) { pass NIL; } Page->:p = raw page_of(t); int64:row = raw screen_row(p, y); p.rows[row].flags = p.rows[row].flags & ~ROW_GOES_ON; pass NIL; };
+// Rows from `top` to `bottom` go up or down by `n`, and nothing is saved
+pub func:turn_region = NIL(Terminal->:t, int64:top, int64:bottom, int64:n, bool:up) never fails {
+    Page->:p = raw page_of(t);
+    drop touch_rows(t, top, bottom);
+    drop part_from_above(t, top);
+    TermCell:e = raw eraser(t);
+    int64:i = raw between(n, 0i64, bottom - top + 1i64);
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        drop turn_rows(p, top, bottom, up);
+        drop clear_row(p, raw screen_row(p, is (up) : bottom : top), e, raw next_stamp(t));
+    }
+    if (!up) { drop end_row(t, bottom); }
+    int64:screen = p.passed + (p.count - p.high);
+    drop move_placed(@t.pictures, screen + top, screen + bottom, n, up, bottom == t.high - 1i64);
+    pass NIL;
+};
+// What scrolls goes up by `n` rows. What leaves the screen at its top is kept, but not that of the other screen
+pub func:scroll_up = NIL(Terminal->:t, int64:n) never fails {
+    if (t.alternate || (t.top > 0i64)) { drop turn_region(t, t.top, t.bottom, n, true); pass NIL; }
+    TermCell:e = raw eraser(t);
+    bool:part = t.bottom < t.high - 1i64;
+    if (part) { drop touch_rows(t, t.bottom + 1i64, t.high - 1i64); }
+    int64:i = raw between(n, 0i64, t.bottom + 1i64);
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        if (t.main.count == t.main.rows.count) { drop save_oldest(t); }
+        drop go_down(@t.main, e, raw next_stamp(t));
+        if (part) { drop hold_placed(@t.pictures, t.main.passed + (t.main.count - t.main.high) + t.bottom); drop turn_rows(@t.main, t.bottom, t.high - 1i64, false); }
+    }
+    pass NIL;
+};
+// The cursor goes down, and where it can't, everything goes up
+pub func:line_down = NIL(Terminal->:t) never fails {
+    t.at.waits = false;
+    if (t.at.y == t.bottom) { drop scroll_up(t, 1i64); } else if (t.at.y < t.high - 1i64) { t.at.y = t.at.y + 1i64; }
+    pass NIL;
+};
+// The row that is full goes on in the next one
+pub func:wrap = NIL(Terminal->:t) never fails {
+    Page->:p = raw page_of(t);
+    int64:row = raw screen_row(p, t.at.y);
+    p.rows[row].flags = p.rows[row].flags | ROW_GOES_ON;
+    t.at.x = 0i64;
+    drop line_down(t);
+    pass NIL;
+};
+
+// --- Cells
+// Before something is written from x0 to x1: of what is wide and only partly there, the other half is nothing, too
+pub func:cut_wide = NIL(TermCell[]:cells, int64:x0, int64:x1, TermCell:e) never fails {
+    if (x0 > 0i64) { if ((cells[x0 - 1i64].look & WIDE) != 0u16) { cells[x0 - 1i64] = e; } }
+    if ((x1 < cells.len) && (x1 > 0i64)) { if ((cells[x1 - 1i64].look & WIDE) != 0u16) { cells[x1] = e; } }
+    pass NIL;
+};
+// Makes room for `n` cells at `x`. What has none at the end is gone
+pub func:push_right = NIL(TermCell[]:cells, int64:x, int64:n, TermCell:e) never fails {
+    if (x > 0i64) { if ((cells[x - 1i64].look & WIDE) != 0u16) { cells[x - 1i64] = e; cells[x] = e; } }
+    int64:i = cells.len - 1i64;
+    while (i >= x + n) decreases (i + 1i64) { cells[i] = cells[i - n]; i = i - 1i64; }
+    int64:stop = is (x + n < cells.len) : x + n : cells.len;
+    drop fill(cells[x...stop], e);
+    if ((cells[cells.len - 1i64].look & WIDE) != 0u16) { cells[cells.len - 1i64] = e; }
+    pass NIL;
+};
+
+// As many cells as there are letters, all of them like `c`. A letter is the lowest byte of a cell, which is written as two numbers
+func:put_eight = NIL(TermCell[]:to, fixed uint8[]:from, TwoWords:c) never fails {
+    int64:k = 0i64;
+    while (k < 8i64) decreases (8i64 - k) { <-((to[k...k + 1i64].ptr) =>! TwoWords->) = TwoWords{ first: c.first | (from[k] => uint64), second: c.second }; k = k + 1i64; }
+    pass NIL;
+};
+func:put_letters = NIL(TermCell[]:to, fixed uint8[]:from, TermCell:like) never fails {
+    TermCell:c = like;
+    c.text = 0u32;
+    TwoWords:q = raw as_words(c);
+    int64:k = 0i64;
+    while (from.len - k >= 8i64) decreases (from.len - k) { drop put_eight(to[k...k + 8i64], from[k...k + 8i64], q); k = k + 8i64; }
+    while (k < from.len) decreases (from.len - k) { c.text = from[k] => uint32; to[k] = c; k = k +% 1i64; }
+    pass NIL;
+};
+pub func:write_ascii = NIL(Terminal->:t, fixed uint8[]:run) never fails {
+    if (((t.at.drawing >> t.at.shift) & 1i64) != 0i64) {
+        int64:k = 0i64;
+        while (k < run.len) decreases (run.len - k) { drop write_cell(t, raw drawn_char(run[k]), false); k = k + 1i64; }
+        t.grapheme = AFTER_ASCII;
+        pass NIL;
+    }
+    Page->:p = raw page_of(t);
+    TermCell:c = t.at.pen;
+    int64:i = 0i64;
+    while (i < run.len) decreases (run.len - i) {
+        if (t.at.waits) { if (raw has_mode(t, MODE_WRAP)) { drop wrap(t); } else { t.at.waits = false; } }
+        int64:x = t.at.x;
+        int64:n = is (run.len - i < t.cols - x) : run.len - i : t.cols - x;
+        int64:row = raw screen_row(p, t.at.y);
+        bool:pushes = raw has_mode(t, MODE_INSERT);
+        drop mark_written(t, row, is (pushes) : t.cols : x + n);
+        drop touch(t, t.at.y, x, x + n);
+        TermCell:e = raw eraser(t);
+        if (pushes) { drop push_right(raw cells_in(p, row), x, n, e); }
+        drop cut_wide(raw cells_in(p, row), x, x + n, e);
+        int64:slot = p.rows[row].slot + x;
+        drop put_letters(p.cells[slot...slot + n], run[i...i + n], c);
+        t.last_x = x + n - 1i64;
+        t.last_y = t.at.y;
+        i = i + n;
+        if (x + n >= t.cols) { p.rows[row].flags = p.rows[row].flags & ~ROW_GOES_ON; t.at.x = t.cols - 1i64; t.at.waits = true; } else { t.at.x = x + n; }
+    }
+    t.cells_written = t.cells_written + run.len;
+    t.last = run[run.len - 1i64] => uint32;
+    t.last_wide = false;
+    t.grapheme = AFTER_ASCII;
+    pass NIL;
+};
+// The set that DEC has for drawing lines, in the place of the small letters
+pub func:drawn_char = uint32(uint8:c) never fails {
+    fixed uint32[32]:DRAWN = [32u32, 9670u32, 9618u32, 9225u32, 9228u32, 9229u32, 9226u32, 176u32, 177u32, 9252u32, 9227u32, 9496u32, 9488u32, 9484u32, 9492u32, 9532u32, 9146u32, 9147u32, 9472u32, 9148u32, 9149u32, 9500u32, 9508u32, 9524u32, 9516u32, 9474u32, 8804u32, 8805u32, 960u32, 8800u32, 163u32, 183u32];
+    pass is ((c >= 95u8) && (c < 127u8)) : DRAWN[(c => int64) - 95i64] : c => uint32;
+};
+// One cell, or two: `text` as a cell has it
+pub func:write_cell = NIL(Terminal->:t, uint32:text, bool:wide) never fails {
+    Page->:p = raw page_of(t);
+    bool:wraps = raw has_mode(t, MODE_WRAP);
+    if (t.at.waits) { if (wraps) { drop wrap(t); } else { t.at.waits = false; } }
+    bool:two = wide && (t.cols > 1i64);
+    if (two && (t.at.x == t.cols - 1i64)) {
+        if (wraps) {
+            TermCell:f = raw eraser(t);
+            f.look = SPACER;
+            int64:full = raw screen_row(p, t.at.y);
+            drop cut_wide(raw cells_in(p, full), t.at.x, t.cols, raw eraser(t));
+            p.cells[p.rows[full].slot + t.at.x] = f;
+            drop touch(t, t.at.y, t.at.x, t.cols);
+            drop mark_row(t, full);
+            drop wrap(t);
+        }
+        else { t.last = 0u32; t.last_x = -1i64; pass NIL; }                 // there's no room for it, and no other row
+    }
+    int64:n = is (two) : 2i64 : 1i64;
+    int64:x = t.at.x;
+    int64:row = raw screen_row(p, t.at.y);
+    TermCell:e = raw eraser(t);
+    if (raw has_mode(t, MODE_INSERT)) { drop push_right(raw cells_in(p, row), x, n, e); }
+    drop cut_wide(raw cells_in(p, row), x, x + n, e);
+    int64:slot = p.rows[row].slot + x;
+    TermCell:c = t.at.pen;
+    c.text = text;
+    if (two) { c.look = c.look | WIDE; }
+    p.cells[slot] = c;
+    if (two) { c.text = 32u32; c.look = (c.look & ~WIDE) | SPACER; p.cells[slot + 1i64] = c; }
+    drop mark_row(t, row);
+    drop touch(t, t.at.y, x, x + n);
+    t.cells_written = t.cells_written + n;
+    t.last = text;
+    t.last_wide = wide;
+    t.last_x = x;
+    t.last_y = t.at.y;
+    if (x + n >= t.cols) { p.rows[row].flags = p.rows[row].flags & ~ROW_GOES_ON; t.at.x = t.cols - 1i64; t.at.waits = true; } else { t.at.x = x + n; }
+    pass NIL;
+};
+// A character that isn't ASCII
+pub func:write_scalar = NIL(Terminal->:t, uint32:c) never fails {
+    GraphemeStep:g = raw grapheme_step(t.grapheme, c);
+    t.grapheme = g.state;
+    if (!g.begins && (t.last_x >= 0i64)) { drop join(t, c); pass NIL; }
+    uint8:w = raw cells_of(c);
+    // Nothing that it could belong to
+    if (w == 0u8) { t.last_x = -1i64; pass NIL; }
+    drop write_cell(t, c, w == 2u8);
+    pass NIL;
+};
+// A character that belongs to the one before
+func:join = NIL(Terminal->:t, uint32:c) never fails {
+    Page->:p = raw page_of(t);
+    int64:row = raw screen_row(p, t.last_y);
+    int64:slot = p.rows[row].slot + t.last_x;
+    TermCell:was = p.cells[slot];
+    uint32[32]:chars = [];
+    int64:n = 1i64;
+    chars[0i64] = was.text;
+    if ((was.text & CLUSTER) != 0u32) {
+        uint32[]:w = raw cluster(@t.words, (was.text & ~CLUSTER) => int64);
+        n = is (w.len < MOST_CLUSTER) : w.len : MOST_CLUSTER;
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) { chars[i] = w[i]; i = i + 1i64; }
+    }
+    // Letters of India with their vowels can have three cells and more: what comes then has one of its own, and is drawn with those before it
+    if (((was.look & WIDE) != 0u16) && ((raw cells_of(c)) == 1u8) && ((raw cells_of(chars[0i64])) == 1u8) && (t.last_y == t.at.y)) {
+        drop write_cell(t, c, false);
+        if (t.last_x > 0i64) { Page->:now = raw page_of(t); int64:k = now.rows[raw screen_row(now, t.last_y)].slot + t.last_x; now.cells[k].look = now.cells[k].look | GOES_WITH; }
+        pass NIL;
+    }
+    if (n >= MOST_CLUSTER) { pass NIL; }
+    uint32:before = chars[n - 1i64];
+    chars[n] = c;
+    if (t.words.ends.count >= t.words.most) { drop collect_clusters(t); }
+    uint32:text = CLUSTER | ((raw intern_cluster(@t.words, chars[0i64...n + 1i64])) =>! uint32);
+    t.last = text;
+    // Where more than one of them would have a cell by itself there are two: the letters of a flag, vowels of India and Thailand that stand beside a letter, letters that India joins. Shells count them like this, too. And so does what becomes a picture
+    bool:picture = (c == 65039u32) && ((raw cells_of(before)) == CAN_BE_PICTURE);
+    if ((picture || ((raw cells_of(c)) != 0u8)) && ((was.look & WIDE) == 0u16) && (t.cols > 1i64) && (t.last_y == t.at.y)) {
+        if (t.last_x < t.cols - 1i64) {
+            int64:x = t.last_x + 1i64;
+            TermCell:e = raw eraser(t);
+            if (raw has_mode(t, MODE_INSERT)) { drop push_right(raw cells_in(p, row), x, 1i64, e); }
+            drop cut_wide(raw cells_in(p, row), x, x + 1i64, e);
+            was.text = text;
+            was.look = was.look | WIDE;
+            p.cells[slot] = was;
+            was.text = 32u32;
+            was.look = (was.look & ~WIDE) | SPACER;
+            p.cells[slot + 1i64] = was;
+            drop mark_row(t, row);
+            drop touch(t, t.last_y, t.last_x, x + 1i64);
+            t.last_wide = true;
+            if (x + 1i64 >= t.cols) { p.rows[row].flags = p.rows[row].flags & ~ROW_GOES_ON; t.at.x = t.cols - 1i64; t.at.waits = true; } else { t.at.x = x + 1i64; }
+            pass NIL;
+        }
+        if (raw has_mode(t, MODE_WRAP)) {
+            // There's no room for the second cell: all of it goes to the next row
+            TermCell:f = raw eraser(t);
+            f.look = SPACER;
+            p.cells[slot] = f;
+            drop mark_row(t, row);
+            TermCell:pen = t.at.pen;
+            t.at.pen = was;
+            t.at.pen.text = 32u32;
+            t.at.waits = true;
+            drop write_cell(t, text, true);
+            t.at.pen = pen;
+            pass NIL;
+        }
+    }
+    p.cells[slot].text = text;
+    drop mark_row(t, row);
+    drop touch(t, t.last_y, t.last_x, t.last_x + 1i64);
+    pass NIL;
+};
+// There are too many clusters: only those that a cell still has stay, with other numbers
+func:keep_clusters = NIL(Page->:p, Clusters->:from, Clusters->:to) never fails {
+    int64:i = 0i64;
+    while (i < p.cells.count) decreases (p.cells.count - i) {
+        uint32:x = p.cells[i].text;
+        if ((x & CLUSTER) != 0u32) { p.cells[i].text = CLUSTER | ((raw intern_cluster(to, raw cluster(from, (x & ~CLUSTER) => int64))) =>! uint32); }
+        i = i +% 1i64;
+    }
+    pass NIL;
+};
+func:collect_clusters = NIL(Terminal->:t) never fails {
+    Clusters:n = raw no_clusters();
+    drop keep_clusters(@t.main, @t.words, @n);
+    drop keep_clusters(@t.other, @t.words, @n);
+    int64:i = 0i64;
+    while (i < t.cold.line.count) decreases (t.cold.line.count - i) {
+        uint32:x = t.cold.line[i].text;
+        if ((x & CLUSTER) != 0u32) { t.cold.line[i].text = CLUSTER | ((raw intern_cluster(@n, raw cluster(@t.words, (x & ~CLUSTER) => int64))) =>! uint32); }
+        i = i + 1i64;
+    }
+    // Half of them have to be new ones before this is done again
+    if (2i64 * n.ends.count > n.most) { n.most = 2i64 * n.ends.count; }
+    t.words = move(n);
+    t.seen_line = -1i64;
+    pass NIL;
+};
+// The cursor is somewhere else now: nothing belongs to what was written before
+pub func:moved = NIL(Terminal->:t) never fails { t.at.waits = false; drop let_go_of_last(t); pass NIL; };
+// The cells are somewhere else now, and the cursor is where it was
+pub func:let_go_of_last = NIL(Terminal->:t) never fails { t.grapheme = NO_GRAPHEME; t.last_x = -1i64; pass NIL; };

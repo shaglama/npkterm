@@ -1,0 +1,273 @@
+mod:keys;
+
+// What a program gets for a key: the bytes that TERM=xterm-256color promises, or those of Kitty's keyboard for a program that has asked for it. https://sw.kovidgoyal.net/kitty/keyboard-protocol/ says what the flags are.
+use "../contracts/term_types.npk".*;
+use "../term/term_state.npk".*;
+use "../term/sequences.npk".{key_flags};
+use "../../../npkgui/src/text/utf8.npk".{put_char, Char, char_at};
+use "../../../npkgui/src/ui/events.npk".*;
+use "../../../npkgui/src/host/keymap.npk".{written_by, small_of};
+
+#[derive(Copy)]
+pub enum:KeyMove = { Press; Repeat; Release; };
+// All three are keysyms of X11: what the key gives with everything that is held, what it gives by itself, and what it gives by itself on a Latin layout. `mods` is X's mask, with Caps Lock and Num Lock
+#[derive(Copy)]
+pub struct:TermKey = { int64:key; int64:bare; int64:base; int64:mods; KeyMove:how; };
+pub fixed int64:MOD_CAPS_LOCK = 2i64;
+pub fixed int64:MOD_NUM_LOCK = 16i64;
+
+fixed int64:FLAG_CLEAR = 1i64;                  // nothing looks like something else
+fixed int64:FLAG_MOVES = 2i64;                  // that a key repeats, and that it's let go
+fixed int64:FLAG_OTHERS = 4i64;                 // what the key gives with Shift, and on a Latin layout
+fixed int64:FLAG_ALL = 8i64;                    // also keys that write something
+fixed int64:FLAG_TEXT = 16i64;                  // and what they write
+// Modifiers, as Kitty numbers them
+fixed int64:WITH_SHIFT = 1i64;
+fixed int64:WITH_ALT = 2i64;
+fixed int64:WITH_CTRL = 4i64;
+fixed int64:WITH_SUPER = 8i64;
+fixed int64:WITH_CAPS = 64i64;
+fixed int64:WITH_NUM = 128i64;
+fixed int64:LOCKS = 192i64;
+
+func:put_word = NIL(List<uint8>->:out, string:s) never fails { fixed uint8[]:b = string_bytes(s); int64:i = 0i64; while (i < b.len) decreases (b.len - i) { drop list_push(out, b[i]); i = i + 1i64; } pass NIL; };
+func:has = bool(int64:all, int64:one) pure never fails { pass (all & one) != 0i64; };
+func:numbered = int64(int64:mods) pure never fails {
+    pass (is (raw has(mods, MOD_SHIFT)) : WITH_SHIFT : 0i64) | (is (raw has(mods, MOD_ALT)) : WITH_ALT : 0i64) | (is (raw has(mods, MOD_CTRL)) : WITH_CTRL : 0i64) | (is (raw has(mods, MOD_SUPER)) : WITH_SUPER : 0i64)
+        | (is (raw has(mods, MOD_CAPS_LOCK)) : WITH_CAPS : 0i64) | (is (raw has(mods, MOD_NUM_LOCK)) : WITH_NUM : 0i64);
+};
+func:character = int64(int64:sym) never fails { if ((sym <= 0i64) || (sym > 17891327i64)) { pass 0i64; } pass (raw written_by(sym =>! uint32)) => int64; };
+func:small_character = int64(int64:sym) never fails { if ((sym <= 0i64) || (sym > 17891327i64)) { pass 0i64; } pass (raw written_by(raw small_of(sym =>! uint32))) => int64; };
+
+// --- Keys that write nothing: a number, and how the sequence ends. 117 is u, and 126 is ~
+#[derive(Copy)]
+struct:Named = { int64:number; int64:last; };
+fixed Named:UNNAMED = Named{ number: 0i64, last: 0i64 };
+func:by_u = Named(int64:n) pure never fails { pass Named{ number: n, last: 117i64 }; };
+func:by_tilde = Named(int64:n) pure never fails { pass Named{ number: n, last: 126i64 }; };
+func:by_letter = Named(int64:letter) pure never fails { pass Named{ number: 1i64, last: letter }; };
+func:named = Named(int64:k) never fails {
+    if ((k == KEY_TAB) || (k == 65056i64)) { pass raw by_u(9i64); }
+    if (k == KEY_ENTER) { pass raw by_u(13i64); }
+    if (k == KEY_ESCAPE) { pass raw by_u(27i64); }
+    if (k == KEY_BACKSPACE) { pass raw by_u(127i64); }
+    if (k == KEY_UP) { pass raw by_letter(65i64); }
+    if (k == KEY_DOWN) { pass raw by_letter(66i64); }
+    if (k == KEY_RIGHT) { pass raw by_letter(67i64); }
+    if (k == KEY_LEFT) { pass raw by_letter(68i64); }
+    if ((k == 65368i64) || (k == 65437i64)) { pass raw by_letter(69i64); }                      // the 5 of the number block without Num Lock
+    if (k == KEY_END) { pass raw by_letter(70i64); }
+    if (k == KEY_HOME) { pass raw by_letter(72i64); }
+    if (k == KEY_INSERT) { pass raw by_tilde(2i64); }
+    if (k == KEY_DELETE) { pass raw by_tilde(3i64); }
+    if (k == KEY_PAGE_UP) { pass raw by_tilde(5i64); }
+    if (k == KEY_PAGE_DOWN) { pass raw by_tilde(6i64); }
+    if ((k >= KEY_F1) && (k <= 65504i64)) {
+        int64:n = k - KEY_F1 + 1i64;
+        if (n == 3i64) { pass raw by_tilde(13i64); }
+        if (n <= 4i64) { pass raw by_letter(79i64 + n); }
+        if (n >= 13i64) { pass raw by_u(57363i64 + n); }
+        pass raw by_tilde(raw number_of_f(n));
+    }
+    if ((k >= 65456i64) && (k <= 65465i64)) { pass raw by_u(57399i64 + k - 65456i64); }         // 0 to 9 of the number block
+    if ((k >= 65429i64) && (k <= 65436i64)) { fixed int64[8]:PAD = [57423i64, 57417i64, 57419i64, 57418i64, 57420i64, 57421i64, 57422i64, 57424i64]; pass raw by_u(PAD[k - 65429i64]); }
+    if ((k >= 65450i64) && (k <= 65455i64)) { fixed int64[6]:SIGNS = [57411i64, 57413i64, 57416i64, 57412i64, 57409i64, 57410i64]; pass raw by_u(SIGNS[k - 65450i64]); }
+    if (k == 65421i64) { pass raw by_u(57414i64); }
+    if (k == 65438i64) { pass raw by_u(57425i64); }
+    if (k == 65439i64) { pass raw by_u(57426i64); }
+    if (k == 65469i64) { pass raw by_u(57415i64); }
+    if (k == 65509i64) { pass raw by_u(57358i64); }                                             // Caps Lock, Scroll Lock, Num Lock, Print, Pause, Menu
+    if (k == 65300i64) { pass raw by_u(57359i64); }
+    if (k == 65407i64) { pass raw by_u(57360i64); }
+    if (k == 65377i64) { pass raw by_u(57361i64); }
+    if (k == 65299i64) { pass raw by_u(57362i64); }
+    if (k == KEY_MENU) { pass raw by_u(57363i64); }
+    if ((k >= 65505i64) && (k <= 65518i64)) {
+        // Shift, Ctrl, two locks, Meta, Alt, Super and Hyper, each left and right
+        fixed int64[14]:HELD = [57441i64, 57447i64, 57442i64, 57448i64, 57358i64, 57358i64, 57446i64, 57452i64, 57443i64, 57449i64, 57444i64, 57450i64, 57445i64, 57451i64];
+        pass raw by_u(HELD[k - 65505i64]);
+    }
+    if (k == 65027i64) { pass raw by_u(57453i64); }                                             // AltGr
+    if (k == 65041i64) { pass raw by_u(57454i64); }
+    if (k == 269025041i64) { pass raw by_u(57438i64); }                                         // quieter, no sound, louder
+    if (k == 269025042i64) { pass raw by_u(57440i64); }
+    if (k == 269025043i64) { pass raw by_u(57439i64); }
+    if (k == 269025044i64) { pass raw by_u(57430i64); }                                         // play or pause, stop, back, on, record
+    if (k == 269025045i64) { pass raw by_u(57432i64); }
+    if (k == 269025046i64) { pass raw by_u(57436i64); }
+    if (k == 269025047i64) { pass raw by_u(57435i64); }
+    if (k == 269025052i64) { pass raw by_u(57437i64); }
+    if (k == 269025073i64) { pass raw by_u(57429i64); }
+    if (k == 269025086i64) { pass raw by_u(57434i64); }
+    if (k == 269025175i64) { pass raw by_u(57433i64); }
+    pass UNNAMED;
+};
+func:number_of_f = int64(int64:n) pure never fails {
+    fixed int64[20]:ALL = [11i64, 12i64, 13i64, 14i64, 15i64, 17i64, 18i64, 19i64, 20i64, 21i64, 23i64, 24i64, 25i64, 26i64, 28i64, 29i64, 31i64, 32i64, 33i64, 34i64];
+    if ((n < 1i64) || (n > 20i64)) { pass 0i64; }
+    pass ALL[n - 1i64];
+};
+// Those that are only there for what they do to others
+func:is_held = bool(int64:k) pure never fails { pass ((k >= 65505i64) && (k <= 65518i64)) || (k == 65407i64) || (k == 65027i64) || (k == 65041i64); };
+
+// --- Sequences
+#[derive(Copy)]
+struct:Sequence = { int64:number; int64:shifted; int64:base; int64:last; int64:mods; KeyMove:how; };
+func:put_sequence = NIL(List<uint8>->:out, Sequence:s, fixed uint8[]:text) never fails {
+    int64:moved = is (s.how == KeyMove.Press) : 0i64 : (is (s.how == KeyMove.Repeat) : 2i64 : 3i64);
+    bool:mods = (s.mods != 0i64) || (moved != 0i64);
+    drop put_word(out, "\x1b[");
+    if ((s.number != 1i64) || mods || (s.last == 117i64)) { drop put_word(out, `&{s.number}`); }
+    if (s.shifted != 0i64) { drop put_word(out, `:&{s.shifted}`); }
+    if (s.base != 0i64) { drop put_word(out, is (s.shifted != 0i64) : `:&{s.base}` : `::&{s.base}`); }
+    if (mods) { drop put_word(out, `;&{s.mods + 1i64}`); }
+    if (moved != 0i64) { drop put_word(out, `:&{moved}`); }
+    int64:i = 0i64;
+    bool:first = true;
+    while (i < text.len) decreases (text.len - i) {
+        Char:c = raw char_at(text, i);
+        i = i + (is (c.size < 1i64) : 1i64 : c.size);
+        if ((c.c < 32u32) || ((c.c >= 127u32) && (c.c < 160u32))) { continue; }
+        drop put_word(out, is (first) : (is (mods) : `;&{c.c}` : `;;&{c.c}`) : `:&{c.c}`);
+        first = false;
+    }
+    drop list_push(out, s.last =>! uint8);
+    pass NIL;
+};
+
+// --- As it has always been
+// What Ctrl makes of a character, or -1 where it does nothing to it
+func:by_ctrl = int64(int64:c) pure never fails {
+    if ((c >= 97i64) && (c <= 122i64)) { pass c - 96i64; }
+    if ((c >= 64i64) && (c <= 95i64)) { pass c - 64i64; }
+    if ((c == 32i64) || (c == 50i64)) { pass 0i64; }
+    if ((c >= 51i64) && (c <= 55i64)) { pass c - 24i64; }
+    if ((c == 56i64) || (c == 63i64)) { pass 127i64; }
+    if (c == 47i64) { pass 31i64; }
+    if (c == 126i64) { pass 30i64; }
+    pass -1i64;
+};
+func:put_old_text = NIL(List<uint8>->:out, TermKey:k, int64:mods) never fails {
+    if (raw has(mods, WITH_SUPER)) { pass NIL; }
+    int64:c = raw character(k.key);
+    if (raw has(mods, WITH_CTRL)) {
+        int64:b = raw by_ctrl(c);
+        // с of a Cyrillic keyboard is where C is
+        if ((b < 0i64) && (c > 126i64)) { b = raw by_ctrl(raw character(k.base)); }
+        if (b >= 0i64) { c = b; }
+        else if (c == 0i64) { pass NIL; }
+    }
+    else if (c == 0i64) { pass NIL; }
+    if (raw has(mods, WITH_ALT)) { drop list_push(out, 27u8); }
+    drop put_char(out, c =>! uint32);
+    pass NIL;
+};
+// Enter, Tab, Backspace and Escape
+func:put_old_control = NIL(List<uint8>->:out, int64:code, int64:mods) never fails {
+    if (raw has(mods, WITH_ALT)) { drop list_push(out, 27u8); }
+    if ((code == 9i64) && (raw has(mods, WITH_SHIFT))) { drop put_word(out, "\x1b[Z"); pass NIL; }
+    drop list_push(out, (is ((code == 127i64) && (raw has(mods, WITH_CTRL))) : 8i64 : code) =>! uint8);
+    pass NIL;
+};
+// The others. `key` isn't one of the number block
+func:put_old_named = NIL(List<uint8>->:out, Terminal->:t, int64:key, int64:mods, KeyMove:how) never fails {
+    Named:n = raw named(key);
+    bool:f = (key >= KEY_F1) && (key <= 65489i64);
+    if (f && (key <= KEY_F1 + 3i64)) { n = raw by_letter(80i64 + key - KEY_F1); }
+    else if (f) { n = raw by_tilde(raw number_of_f(key - KEY_F1 + 1i64)); }
+    else if (key == KEY_MENU) { n = raw by_tilde(29i64); }
+    if ((n.last == 0i64) || (n.last == 117i64)) { pass NIL; }
+    if ((mods == 0i64) && (how == KeyMove.Press) && (n.last != 126i64) && (f || (raw has(t.modes, MODE_CURSOR_KEYS)))) { drop put_word(out, "\x1bO"); drop list_push(out, n.last =>! uint8); pass NIL; }
+    drop put_sequence(out, Sequence{ number: n.number, shifted: 0i64, base: 0i64, last: n.last, mods: mods, how: how }, string_bytes(""));
+    pass NIL;
+};
+
+// --- Which modifiers are held. Hosts say how it was before the key, and Kitty says how it is with it
+func:with_this = int64(Terminal->:t, TermKey:k, int64:mods) never fails {
+    if ((k.key < 65505i64) || (k.key > 65518i64)) {
+        if (k.key != 65407i64) { pass mods; }
+        if (k.how != KeyMove.Release) { if (k.how == KeyMove.Press) { t.lock_was = mods & WITH_NUM; } pass mods | WITH_NUM; }
+        pass is (t.lock_was != 0i64) : mods & ~WITH_NUM : mods | WITH_NUM;
+    }
+    int64:at = k.key - 65505i64;
+    if ((at == 4i64) || (at == 5i64)) {
+        if (k.how != KeyMove.Release) { if (k.how == KeyMove.Press) { t.lock_was = mods & WITH_CAPS; } pass mods | WITH_CAPS; }
+        pass is (t.lock_was != 0i64) : mods & ~WITH_CAPS : mods | WITH_CAPS;
+    }
+    int64:own = is (at < 2i64) : WITH_SHIFT : (is (at < 4i64) : WITH_CTRL : (is ((at == 8i64) || (at == 9i64)) : WITH_ALT : (is ((at == 10i64) || (at == 11i64)) : WITH_SUPER : 0i64)));
+    if (k.how != KeyMove.Release) { t.mods_down = t.mods_down | (1i64 << at); pass mods | own; }
+    t.mods_down = t.mods_down & ~(1i64 << at);
+    // The other one of the two may still be down
+    pass is (raw has(t.mods_down, 1i64 << (at ^ 1i64))) : mods | own : mods & ~own;
+};
+// Somebody uses another window: nothing is held any more as far as one can see from here
+pub func:no_keys_held = NIL(Terminal->:t) never fails { t.mods_down = 0i64; t.lock_was = 0i64; pass NIL; };
+
+// What the program gets for a key. `text` is what the key writes, if it does
+pub func:put_key = NIL(List<uint8>->:out, Terminal->:t, TermKey:k, fixed uint8[]:text) never fails {
+    int64:flags = raw key_flags(t);
+    int64:mods = raw with_this(t, k, raw numbered(k.mods));
+    bool:all = raw has(flags, FLAG_ALL);
+    bool:clear = all || (raw has(flags, FLAG_CLEAR));
+    KeyMove:how = is (raw has(flags, FLAG_MOVES)) : k.how : KeyMove.Press;
+    if ((k.how == KeyMove.Release) && (how == KeyMove.Press)) { pass NIL; }
+    Named:n = raw named(k.key);
+    bool:pad = (n.number >= 57399i64) && (n.number <= 57426i64);
+    int64:others = mods & (WITH_ALT | WITH_CTRL | WITH_SUPER);
+    int64:plain = mods & ~LOCKS;
+
+    // --- Keys that write something, and digits of the number block with Num Lock
+    bool:writes = (n.last == 0i64) || (pad && ((raw character(k.key)) != 0i64) && (k.key != 65421i64));
+    if (writes) {
+        if (!all && (others == 0i64)) {
+            if (k.how == KeyMove.Release) { pass NIL; }
+            if (text.len > 0i64) { int64:i = 0i64; while (i < text.len) decreases (text.len - i) { drop list_push(out, text[i]); i = i + 1i64; } pass NIL; }
+            drop put_old_text(out, k, 0i64);
+            pass NIL;
+        }
+        if (!clear) { if (k.how != KeyMove.Release) { drop put_old_text(out, k, plain); } pass NIL; }
+        Sequence:s = Sequence{ number: n.number, shifted: 0i64, base: 0i64, last: 117i64, mods: is (all) : mods : plain, how: how };
+        if (n.last == 0i64) {
+            s.number = raw small_character(k.bare);
+            if (s.number == 0i64) { s.number = raw small_character(k.key); }
+            // Without a number it's something that several keys have written together: then there is only its text
+            if ((s.number == 0i64) && (text.len == 0i64)) { pass NIL; }
+            if (raw has(flags, FLAG_OTHERS)) {
+                int64:big = raw character(k.key);
+                if ((raw has(mods, WITH_SHIFT)) && (big != s.number)) { s.shifted = big; }
+                int64:latin = raw character(k.base);
+                if ((latin != s.number) && (s.number != 0i64)) { s.base = latin; }
+            }
+            if ((s.number == 0i64) && !(raw has(flags, FLAG_TEXT))) { if (k.how != KeyMove.Release) { drop put_all_text(out, text); } pass NIL; }
+        }
+        drop put_sequence(out, s, text[0i64...(is ((raw has(flags, FLAG_TEXT)) && all && (k.how != KeyMove.Release)) : text.len : 0i64)]);
+        pass NIL;
+    }
+
+    // --- Enter, Tab and Backspace stay what they are as long as they can, so that somebody can write `reset` after a program has gone without a word
+    if ((n.last == 117i64) && (n.number < 128i64)) {
+        bool:stays = n.number != 27i64;
+        if (!all && stays && (k.how == KeyMove.Release)) { pass NIL; }
+        if (!clear || (!all && stays && (plain == 0i64))) { if (k.how != KeyMove.Release) { drop put_old_control(out, n.number, plain); } pass NIL; }
+        drop put_sequence(out, Sequence{ number: n.number, shifted: 0i64, base: 0i64, last: 117i64, mods: is (stays && !all) : plain : mods, how: how }, text[0i64...0i64]);
+        pass NIL;
+    }
+    if (!clear) {
+        // The number block is like the other keys
+        int64:same = raw plain_key(k.key);
+        if (same == KEY_ENTER) { if (k.how != KeyMove.Release) { drop put_old_control(out, 13i64, plain); } pass NIL; }
+        drop put_old_named(out, t, same, plain, how);
+        pass NIL;
+    }
+    if ((raw is_held(k.key)) && !all) { pass NIL; }
+    drop put_sequence(out, Sequence{ number: n.number, shifted: 0i64, base: 0i64, last: n.last, mods: mods, how: how }, text[0i64...0i64]);
+    pass NIL;
+};
+func:put_all_text = NIL(List<uint8>->:out, fixed uint8[]:text) never fails { int64:i = 0i64; while (i < text.len) decreases (text.len - i) { drop list_push(out, text[i]); i = i + 1i64; } pass NIL; };
+// Text from an input method, which has no key
+pub func:put_written = NIL(List<uint8>->:out, Terminal->:t, fixed uint8[]:text) never fails {
+    int64:flags = raw key_flags(t);
+    if ((raw has(flags, FLAG_ALL)) && (raw has(flags, FLAG_TEXT))) { drop put_sequence(out, Sequence{ number: 0i64, shifted: 0i64, base: 0i64, last: 117i64, mods: 0i64, how: KeyMove.Press }, text); pass NIL; }
+    drop put_all_text(out, text);
+    pass NIL;
+};

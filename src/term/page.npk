@@ -1,0 +1,125 @@
+mod:page;
+
+// The cells of a screen, and above it the rows that have scrolled out of it: a ring of rows, each of which knows where its cells are. Scrolling moves no cell.
+use "../contracts/term_types.npk".*;
+
+pub struct:Page = {
+    List<TermCell>:cells;
+    List<TermRow>:rows;                         // as many as there is room for
+    int64:cols; int64:high;                     // of the screen
+    int64:first;                                // where the oldest row is
+    int64:count;                                // of rows that are there; the last `high` are the screen
+    int64:passed;                               // rows that were older, and aren't here any more: the oldest row here has this number
+};
+pub func:new_page = Page(int64:cols, int64:high, int64:above, int64:stamp) never fails {
+    int64:room = high + above;
+    Page:p = Page{ cells: raw list_init::<TermCell>(room * cols), rows: raw list_init::<TermRow>(room), cols: cols, high: high, first: 0i64, count: high, passed: 0i64 };
+    int64:i = 0i64;
+    while (i < room) decreases (room - i) { drop list_push(@p.rows, TermRow{ slot: i * cols, stamp: stamp, flags: 0i64, code: 0i64, used: 0i64 }); i = i + 1i64; }
+    i = 0i64;
+    while (i < high * cols) decreases ((high * cols) - i) { drop list_push(@p.cells, BLANK); i = i + 1i64; }
+    pass move(p);
+};
+// Row `k` of those that are there, from the oldest one, as an index into `rows`
+pub func:place_in_ring = int64(Page->:p, int64:k) never fails { int64:i = p.first + k; pass is (i >= p.rows.count) : i - p.rows.count : i; };
+pub func:screen_row = int64(Page->:p, int64:y) never fails { pass (raw place_in_ring(p, (p.count - p.high) + y)); };
+pub func:cells_in = TermCell[](Page->:p, int64:row) never fails { int64:s = p.rows[row].slot; pass p.cells[s...s + p.cols]; };
+pub func:cells_of_screen = TermCell[](Page->:p, int64:y) never fails { pass (raw cells_in(p, raw screen_row(p, y))); };
+
+pub func:fill = NIL(TermCell[]:cells, TermCell:c) never fails {
+    TwoWords:q = raw as_words(c);
+    int64:i = 0i64;
+    while (i < cells.len) decreases (cells.len - i) { <-(cells[i...i +% 1i64].ptr =>! TwoWords->) = q; i = i +% 1i64; }
+    pass NIL;
+};
+// Moves rows from `from` to `to` by one place: the first one becomes the last, or the other way round
+pub func:turn_rows = NIL(Page->:p, int64:from, int64:to, bool:up) never fails {
+    if (up) {
+        TermRow:r = p.rows[raw screen_row(p, from)];
+        int64:y = from;
+        while (y < to) decreases (to - y) { int64:here = raw screen_row(p, y); int64:below = raw screen_row(p, y + 1i64); p.rows[here] = p.rows[below]; y = y + 1i64; }
+        p.rows[raw screen_row(p, to)] = r;
+        pass NIL;
+    }
+    TermRow:r = p.rows[raw screen_row(p, to)];
+    int64:y = to;
+    while (y > from) decreases y { int64:here = raw screen_row(p, y); int64:over = raw screen_row(p, y - 1i64); p.rows[here] = p.rows[over]; y = y - 1i64; }
+    p.rows[raw screen_row(p, from)] = r;
+    pass NIL;
+};
+pub func:clear_row = NIL(Page->:p, int64:row, TermCell:empty, int64:stamp) never fails {
+    // Most rows are empty from somewhere on
+    bool:blank = empty.paper == USUAL;
+    int64:slot = p.rows[row].slot;
+    drop fill(p.cells[slot...slot + (is (blank) : p.rows[row].used : p.cols)], empty);
+    p.rows[row].used = is (blank) : 0i64 : p.cols;
+    p.rows[row].flags = 0i64;
+    p.rows[row].code = 0i64;
+    p.rows[row].stamp = stamp;
+    pass NIL;
+};
+// The screen goes down by one row, and a new one is its last. Where there's no more room the oldest is taken for it, whose cells somebody has saved
+pub func:go_down = NIL(Page->:p, TermCell:empty, int64:stamp) never fails {
+    if (p.count < p.rows.count) {
+        p.count = p.count + 1i64;
+        // Its cells may never have been there yet
+        int64:need = (p.rows[raw screen_row(p, p.high - 1i64)]).slot + p.cols;
+        while (p.cells.count < need) decreases (need - p.cells.count) { drop list_push(@p.cells, BLANK); }
+    }
+    else { p.first = raw place_in_ring(p, 1i64); p.passed = p.passed + 1i64; }
+    drop clear_row(p, raw screen_row(p, p.high - 1i64), empty, stamp);
+    pass NIL;
+};
+// How many cells of a row aren't blank, and everything in it when it goes on
+pub func:length_of_row = int64(fixed TermCell[]:cells, int64:flags) never fails {
+    if ((flags & ROW_GOES_ON) != 0i64) { pass cells.len; }
+    int64:n = cells.len;
+    // Most rows end with many: eight at once
+    while (n >= 8i64) decreases n {
+        fixed TermCell[]:w = cells[n - 8i64...n];
+        uint32:other = 0u32;
+        int64:i = 0i64;
+        while (i < 8i64) decreases (8i64 - i) { TermCell:c = w[i]; other = other | (c.text ^ 32u32) | (c.paper ^ USUAL) | ((c.look & ~KINDS) => uint32) | (c.extra => uint32); i = i + 1i64; }
+        if (other != 0u32) { break; }
+        n = n - 8i64;
+    }
+    while (n > 0i64) decreases n {
+        TermCell:c = cells[n - 1i64];
+        if ((c.text != 32u32) || (c.paper != USUAL) || ((c.look & ~KINDS) != 0u16) || (c.extra != 0u16)) { break; }
+        n = n - 1i64;
+    }
+    pass n;
+};
+// How many cells of the row `k` of those that are kept belong to its line. `going`: whether that began above it
+pub func:share_of_row = int64(Page->:p, int64:k, bool:going) never fails {
+    int64:row = raw place_in_ring(p, k);
+    int64:flags = p.rows[row].flags;
+    TermCell[]:cells = raw cells_in(p, row);
+    int64:n = is ((flags & ROW_GOES_ON) != 0i64) : cells.len : raw length_of_row(cells[0i64...p.rows[row].used], flags);
+    // A row that a line has gone on in is a row, too, when there's nothing but spaces in it
+    if (n == 0i64) { pass is (going) : 1i64 : 0i64; }
+    if ((n < cells.len) || (n == 1i64)) { pass n; }
+    if (!(raw is_filler(cells, n - 1i64))) { pass n; }
+    // Only something wide leaves a cell free before it. When it's no longer there, the cell becomes one like the others
+    bool:free = (flags & ROW_GOES_ON) != 0i64;
+    if (free && (k + 1i64 < p.count)) { free = (p.cells[p.rows[raw place_in_ring(p, k + 1i64)].slot].look & WIDE) != 0u16; }
+    if (free) { pass n - 1i64; }
+    cells[n - 1i64].look = cells[n - 1i64].look & ~SPACER;
+    pass n;
+};
+// Whether there's nothing but paper in cells
+pub func:is_paper = bool(fixed TermCell[]:cells) never fails {
+    int64:n = cells.len;
+    while (n > 0i64) decreases n {
+        n = n - 1i64;
+        TermCell:c = cells[n];
+        if ((c.text != 32u32) || ((c.look & ~KINDS) != 0u16) || (c.extra != 0u16)) { pass false; }
+    }
+    pass true;
+};
+// The cell at the end of a row that had no room for something wide
+pub func:is_filler = bool(fixed TermCell[]:cells, int64:x) never fails {
+    if ((cells[x].look & SPACER) == 0u16) { pass false; }
+    if (x == 0i64) { pass true; }
+    pass (cells[x - 1i64].look & WIDE) == 0u16;
+};

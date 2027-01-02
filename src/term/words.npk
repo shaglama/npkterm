@@ -1,0 +1,128 @@
+mod:words;
+
+// What cells point at, because there's no room for it in sixteen bytes: clusters of several characters, and links and the colours of underlines.
+use "../../../npkgui/src/system/hash_index.npk".*;
+use "../../../npkgui/src/system/os_files.npk".{add_all, same_text};
+use "../contracts/term_types.npk".*;
+
+// --- Clusters. Each is there once, and its number never means another one until `forget_clusters`
+pub fixed int64:MOST_CLUSTERS = 65536i64;
+pub struct:Clusters = { List<uint32>:chars; List<int64>:ends; HashIndex:by_hash; int64:most; };                      // `most`: when it's time to look which ones are still used
+pub func:no_clusters = Clusters() never fails { pass Clusters{ chars: raw list_init::<uint32>(64i64), ends: raw list_init::<int64>(16i64), by_hash: raw hash_index(), most: MOST_CLUSTERS }; };
+pub func:cluster = uint32[](Clusters->:t, int64:n) never fails {
+    if ((n < 0i64) || (n >= t.ends.count)) { pass t.chars[0i64...0i64]; }
+    pass t.chars[(is (n == 0i64) : 0i64 : t.ends[n - 1i64])...t.ends[n]];
+};
+func:same_chars = bool(uint32[]:a, fixed uint32[]:b) never fails {
+    if (a.len != b.len) { pass false; }
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { if (a[i] != b[i]) { pass false; } i = i + 1i64; }
+    pass true;
+};
+pub func:intern_cluster = int64(Clusters->:t, fixed uint32[]:chars) never fails {
+    int64:h = HASH_START;
+    int64:i = 0i64;
+    while (i < chars.len) decreases (chars.len - i) { h = raw mixed(h, chars[i] => int64); i = i + 1i64; }
+    Found:f = raw find_next(@t.by_hash, h, -1i64);
+    while (f.value >= 0i64) unbounded {
+        if (raw same_chars(raw cluster(t, f.value), chars)) { pass f.value; }
+        f = raw find_next(@t.by_hash, h, f.at);
+    }
+    int64:n = t.ends.count;
+    i = 0i64;
+    while (i < chars.len) decreases (chars.len - i) { drop list_push(@t.chars, chars[i]); i = i + 1i64; }
+    drop list_push(@t.ends, t.chars.count);
+    drop remember(@t.by_hash, h, n);
+    pass n;
+};
+
+// --- Links, and the colours of underlines. A cell has one number for both
+#[derive(Copy)]
+pub struct:Extra = { int64:link; uint32:line; };                // a link, or 0; the colour of the underline, or USUAL for that of the text
+#[derive(Copy)]
+pub struct:LinkPlace = { int64:from; int64:middle; int64:to; }; // of `bytes`: the address, and then its id
+pub fixed int64:MOST_EXTRAS = 65535i64;
+pub struct:Extras = { List<Extra>:all; List<LinkPlace>:links; List<uint8>:bytes; HashIndex:by_hash; HashIndex:links_by_hash; List<int64>:free; };      // `free`: numbers that no cell has any more
+pub func:no_extras = Extras() never fails {
+    Extras:x = Extras{ all: raw list_init::<Extra>(8i64), links: raw list_init::<LinkPlace>(8i64), bytes: raw list_init::<uint8>(64i64), by_hash: raw hash_index(), links_by_hash: raw hash_index(), free: raw list_init::<int64>(0i64) };
+    drop list_push(@x.all, Extra{ link: 0i64, line: USUAL });
+    drop list_push(@x.links, LinkPlace{ from: 0i64, middle: 0i64, to: 0i64 });
+    pass move(x);
+};
+// The number for a cell, or 0 when there are too many
+pub func:intern_extra = int64(Extras->:x, Extra:e) never fails {
+    if ((e.link == 0i64) && (e.line == USUAL)) { pass 0i64; }
+    int64:h = raw mixed(raw mixed(HASH_START, e.link), e.line => int64);
+    Found:f = raw find_next(@x.by_hash, h, -1i64);
+    while (f.value >= 0i64) unbounded {
+        Extra:o = x.all[f.value];
+        if ((o.link == e.link) && (o.line == e.line)) { pass f.value; }
+        f = raw find_next(@x.by_hash, h, f.at);
+    }
+    if (x.free.count > 0i64) {
+        int64:n = x.free[x.free.count - 1i64];
+        drop list_truncate(@x.free, x.free.count - 1i64);
+        x.all[n] = e;
+        drop remember(@x.by_hash, h, n);
+        pass n;
+    }
+    if (x.all.count > MOST_EXTRAS) { pass 0i64; }
+    drop list_push(@x.all, e);
+    drop remember(@x.by_hash, h, x.all.count - 1i64);
+    pass x.all.count - 1i64;
+};
+// Two with one address and one id are one link, wherever they stand. Without an id, each that is opened is another one
+pub func:intern_link = int64(Extras->:x, fixed uint8[]:address, fixed uint8[]:id) never fails {
+    int64:h = raw hash_of(id, raw hash_of(address, HASH_START));
+    if (id.len > 0i64) {
+        Found:f = raw find_next(@x.links_by_hash, h, -1i64);
+        while (f.value >= 0i64) unbounded {
+            LinkPlace:p = x.links[f.value];
+            if ((raw same_text(x.bytes[p.from...p.middle], address)) && (raw same_text(x.bytes[p.middle...p.to], id))) { pass f.value; }
+            f = raw find_next(@x.links_by_hash, h, f.at);
+        }
+    }
+    else if (x.links.count > 1i64) {
+        // One after the other, as `ls` writes them, and nothing in between
+        LinkPlace:q = x.links[x.links.count - 1i64];
+        if ((q.to == q.middle) && (raw same_text(x.bytes[q.from...q.middle], address))) { pass x.links.count - 1i64; }
+    }
+    if (x.links.count > MOST_EXTRAS) { pass 0i64; }
+    int64:from = x.bytes.count;
+    drop add_all(@x.bytes, address);
+    int64:middle = x.bytes.count;
+    drop add_all(@x.bytes, id);
+    drop list_push(@x.links, LinkPlace{ from: from, middle: middle, to: x.bytes.count });
+    if (id.len > 0i64) { drop remember(@x.links_by_hash, h, x.links.count - 1i64); }
+    pass x.links.count - 1i64;
+};
+// Whether another one would find no number
+pub func:is_out_of_extras = bool(Extras->:x) never fails { pass (x.free.count == 0i64) && ((x.all.count > MOST_EXTRAS) || (x.links.count > MOST_EXTRAS)); };
+// Only those that are `used` stay, and they keep their numbers. Links get new ones
+pub func:free_extras = NIL(Extras->:x, fixed bool[]:used) never fails {
+    Extras:n = raw no_extras();
+    int64:i = 1i64;
+    while (i < x.all.count) decreases (x.all.count - i) {
+        Extra:e = Extra{ link: 0i64, line: USUAL };
+        if (used[i]) {
+            e = x.all[i];
+            if (e.link > 0i64) { LinkPlace:p = x.links[e.link]; e.link = raw intern_link(@n, x.bytes[p.from...p.middle], x.bytes[p.middle...p.to]); }
+            drop remember(@n.by_hash, raw mixed(raw mixed(HASH_START, e.link), e.line => int64), i);
+        }
+        else { drop list_push(@n.free, i); }
+        drop list_push(@n.all, e);
+        i = i + 1i64;
+    }
+    <-x = move(n);
+    pass NIL;
+};
+pub func:id_of = fixed uint8[](Extras->:x, int64:link) never fails {
+    if ((link <= 0i64) || (link >= x.links.count)) { pass x.bytes[0i64...0i64]; }
+    pass x.bytes[x.links[link].middle...x.links[link].to];
+};
+pub func:extra_of = Extra(Extras->:x, uint16:n) never fails { int64:i = n => int64; pass is (i < x.all.count) : x.all[i] : x.all[0i64]; };
+pub func:link_of = int64(Extras->:x, uint16:n) never fails { pass (raw extra_of(x, n)).link; };
+pub func:address_of = fixed uint8[](Extras->:x, int64:link) never fails {
+    if ((link <= 0i64) || (link >= x.links.count)) { pass x.bytes[0i64...0i64]; }
+    pass x.bytes[x.links[link].from...x.links[link].middle];
+};

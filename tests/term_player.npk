@@ -1,0 +1,225 @@
+mod:term_player;
+
+// Plays what a program sends to a terminal, and says how everything looks afterwards: tests/trm*.py compare that with other terminals and with models of their own.
+use "../src/contracts/term_types.npk".*;
+use "../src/term/terminal.npk".*;
+use "../src/term/term_state.npk".*;
+use "../src/term/reflow.npk".{set_size};
+use "../src/term/view.npk".*;
+use "../src/term/chosen.npk".*;
+use "../src/term/search.npk".*;
+use "../src/term/page.npk".*;
+use "../src/term/words.npk".*;
+use "../src/term/cold_lines.npk".*;
+use "../src/term/strings.npk".{command_begins, command_ends};
+use "../../npkgui/src/text/utf8.npk".{put_char};
+use "../../npkgui/src/system/os_files.npk".{WholeFile};
+use "../src/protocols/keys.npk".*;
+use "../src/protocols/mouse.npk".*;
+use "../src/term/links.npk".*;
+use "../src/term/graphics.npk".{SeenPicture, seen_pictures};
+use "../src/protocols/term_pictures.npk".{Pictures, TermPicture, TermPlaced, pixels_of};
+use "./batch.npk".*;
+
+func:four_of = int64(fixed uint8[]:b, int64:at) never fails { pass (b[at] => int64) | ((b[at + 1i64] => int64) << 8i64) | ((b[at + 2i64] => int64) << 16i64) | ((b[at + 3i64] => int64) << 24i64); };
+func:put_n = NIL(List<uint8>->:o, int64:v, int64:n) never fails { int64:i = 0i64; while (i < n) decreases (n - i) { drop list_push(o, ((v >> (8i64 * i)) & 255i64) =>! uint8); i = i + 1i64; } pass NIL; };
+func:put_all = NIL(List<uint8>->:o, fixed uint8[]:b) never fails { drop put_n(o, b.len, 4i64); int64:i = 0i64; while (i < b.len) decreases (b.len - i) { drop list_push(o, b[i]); i = i + 1i64; } pass NIL; };
+
+// A cell: how many bytes its text has, the text, its colours, its look, its link and the colour of its underline
+func:put_cell = NIL(Terminal->:t, List<uint8>->:o, TermCell:c) never fails {
+    List<uint8>:w = raw list_init::<uint8>(8i64);
+    if ((c.text & CLUSTER) != 0u32) { uint32[]:k = raw cluster(@t.words, (c.text & ~CLUSTER) => int64); int64:i = 0i64; while (i < k.len) decreases (k.len - i) { drop put_char(@w, k[i]); i = i + 1i64; } }
+    else { drop put_char(@w, c.text); }
+    drop list_push(o, w.count =>! uint8);
+    int64:i = 0i64;
+    while (i < w.count) decreases (w.count - i) { drop list_push(o, w[i]); i = i + 1i64; }
+    drop put_n(o, c.ink => int64, 4i64);
+    drop put_n(o, c.paper => int64, 4i64);
+    drop put_n(o, c.look => int64, 2i64);
+    Extra:e = raw extra_of(@t.extras, c.extra);
+    drop put_n(o, e.line => int64, 4i64);
+    fixed uint8[]:a = raw address_of(@t.extras, e.link);
+    drop list_push(o, (is (a.len > 255i64) : 255i64 : a.len) =>! uint8);
+    i = 0i64;
+    while ((i < a.len) && (i < 255i64)) decreases (a.len - i) { drop list_push(o, a[i]); i = i + 1i64; }
+    pass NIL;
+};
+// Every row that there is, from the oldest one to the end of the screen
+func:every_row = NIL(Terminal->:t, List<ShownRow>->:rows) never fails {
+    Anchor:was = t.view;
+    Anchor:a = raw oldest_row(t);
+    while (!(raw is_nowhere(a))) unbounded {
+        drop see_row(t, a);
+        List<ShownRow>:some = raw list_init::<ShownRow>(t.high);
+        drop seen_rows(t, @some);
+        bool:last = raw is_nowhere(t.view);
+        int64:i = 0i64;
+        while (i < (is (last) : some.count : 1i64)) decreases (some.count + 1i64 - i) { drop list_push(rows, some[i]); i = i + 1i64; }
+        a = is (last) : NOWHERE : raw row_after(t, a);
+    }
+    t.view = was;
+    pass NIL;
+};
+// The rows that are seen, or all of them, and everything else that somebody could ask for
+func:put_seen = NIL(Terminal->:t, List<uint8>->:o, bool:all) never fails {
+    List<ShownRow>:rows = raw list_init::<ShownRow>(t.high);
+    if (all) { drop every_row(t, @rows); } else { drop seen_rows(t, @rows); }
+    drop put_n(o, t.cols, 4i64); drop put_n(o, rows.count, 4i64);
+    drop put_n(o, t.at.x, 4i64); drop put_n(o, t.at.y, 4i64); drop put_n(o, is (t.at.waits) : 1i64 : 0i64, 4i64);
+    drop put_n(o, t.modes | (is (raw is_gone_back(t)) : 1073741824i64 : 0i64) | (is (t.at.origin) : MODE_ORIGIN : 0i64), 4i64); drop put_n(o, raw all_rows(t), 4i64); drop put_n(o, raw rows_above_view(t), 4i64);
+    drop put_all(o, t.title[0i64...t.title.count]);
+    drop put_all(o, t.folder[0i64...t.folder.count]);
+    drop put_all(o, t.answers[0i64...t.answers.count]);
+    drop put_n(o, t.events.count, 4i64);
+    int64:i = 0i64;
+    while (i < t.events.count) decreases (t.events.count - i) { TermEvent:e = t.events[i]; drop put_n(o, raw event_number(e.kind), 4i64); drop put_n(o, e.a, 4i64); drop put_n(o, e.b, 4i64); drop put_all(o, raw event_text(t, e)); i = i + 1i64; }
+    List<TermCell>:cells = raw list_init::<TermCell>(t.cols);
+    i = 0i64;
+    while (i < rows.count) decreases (rows.count - i) {
+        drop put_n(o, rows[i].flags, 4i64);
+        drop put_n(o, rows[i].code, 4i64);
+        drop list_clear(@cells);
+        drop put_row(t, rows[i].at, @cells);
+        int64:x = 0i64;
+        while (x < cells.count) decreases (cells.count - x) { drop put_cell(t, o, cells[x]); x = x + 1i64; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// The pictures that there are, and the places of them that are seen. Of small ones also every pixel
+func:put_pictures = NIL(Terminal->:t, List<uint8>->:o) never fails {
+    Pictures->:p = @t.pictures;
+    drop put_n(o, p.bytes, 4i64);
+    drop put_n(o, p.all.count, 4i64);
+    int64:i = 0i64;
+    while (i < p.all.count) decreases (p.all.count - i) {
+        TermPicture:g = p.all[i];
+        drop put_n(o, g.id, 8i64); drop put_n(o, g.number, 8i64); drop put_n(o, g.width, 4i64); drop put_n(o, g.height, 4i64);
+        fixed uint8[]:b = raw pixels_of(p, i);
+        bool:small = g.width * g.height <= 4096i64;
+        int64:y = 0i64;
+        while (small && (y < g.height)) decreases (g.height - y) { int64:x = 0i64; while (x < 4i64 * g.width) decreases ((4i64 * g.width) - x) { drop list_push(o, b[((4i64 * y) * g.width) + x]); x = x + 1i64; } y = y + 1i64; }
+        i = i + 1i64;
+    }
+    List<ShownRow>:rows = raw list_init::<ShownRow>(t.high);
+    drop seen_rows(t, @rows);
+    List<SeenPicture>:seen = raw list_init::<SeenPicture>(4i64);
+    drop seen_pictures(t, rows[0i64...rows.count], @seen);
+    drop put_n(o, seen.count, 4i64);
+    i = 0i64;
+    while (i < seen.count) decreases (seen.count - i) {
+        TermPlaced:q = seen[i].place;
+        drop put_n(o, seen[i].at, 4i64); drop put_n(o, q.id, 4i64); drop put_n(o, seen[i].y, 4i64); drop put_n(o, q.x, 4i64); drop put_n(o, q.cols, 4i64); drop put_n(o, q.rows, 4i64); drop put_n(o, q.gone_above, 4i64); drop put_n(o, q.gone_below, 4i64);
+        drop put_n(o, q.shift_x, 4i64); drop put_n(o, q.shift_y, 4i64); drop put_n(o, q.width, 4i64); drop put_n(o, q.height, 4i64); drop put_n(o, q.from_x, 4i64); drop put_n(o, q.from_y, 4i64); drop put_n(o, q.part_width, 4i64); drop put_n(o, q.part_height, 4i64); drop put_n(o, q.layer, 4i64);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+func:choose_by = ChooseBy(int64:n) never fails {
+    if (n == 1i64) { pass ChooseBy.Word; }
+    if (n == 2i64) { pass ChooseBy.Line; }
+    if (n == 3i64) { pass ChooseBy.Block; }
+    if (n == 4i64) { pass ChooseBy.Output; }
+    pass ChooseBy.Cell;
+};
+func:event_number = int64(TermEventKind:k) never fails {
+    pick (k) {
+        (TermEventKind.Title) { pass 0i64; }, (TermEventKind.Bell) { pass 1i64; }, (TermEventKind.Folder) { pass 2i64; }, (TermEventKind.Copy) { pass 3i64; }, (TermEventKind.Ask) { pass 4i64; },
+        (TermEventKind.Link) { pass 5i64; }, (TermEventKind.Source) { pass 6i64; }, (TermEventKind.Done) { pass 7i64; }, (TermEventKind.Ended) { pass 8i64; }, (TermEventKind.Refused) { pass 9i64; }
+    }
+    pass -1i64;
+};
+
+func:main = int32(cstring[]:argv) {
+    WholeFile:f = raw load_cases(argv);
+    if (!f.good) { exit 2i32; }
+    fixed uint8[]:b = f.bytes[0i64...f.bytes.len];
+    Answers:out = raw no_answers();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        at = c.to;
+        // Six numbers: columns, rows, rows that stay cells, lines behind them, bytes of these, and whether the clipboard may be read
+        Terminal:t = raw new_terminal(c.n[0i64], c.n[1i64], TermLimits{ hot_rows: c.n[2i64], cold_lines: c.n[3i64], cold_bytes: c.n[4i64], picture_bytes: 1048576i64 });
+        t.may_read = c.n[5i64] != 0i64;
+        Search:s = raw no_search();
+        List<uint8>:o = raw list_init::<uint8>(4096i64);
+        // What happens: a letter, four bytes that say how long, and that
+        int64:i = c.from;
+        while (i + 5i64 <= c.to) decreases (c.to - i) {
+            uint8:what = b[i];
+            int64:n = raw four_of(b, i + 1i64);
+            fixed uint8[]:d = b[i + 5i64...i + 5i64 + n];
+            i = i + 5i64 + n;
+            if (what == 102u8) { drop feed_terminal(@t, d); }                                                   // f
+            if (what == 115u8) { drop set_size(@t, raw four_of(d, 0i64), raw four_of(d, 4i64)); }               // s
+            if (what == 118u8) { drop scroll_view(@t, (raw four_of(d, 0i64)) - 1000000i64); }                   // v
+            if (what == 112u8) { drop put_seen(@t, @o, false); }                                                // p
+            if (what == 101u8) { drop put_seen(@t, @o, true); }                                                 // e
+            // Choosing: what, twice the column and a half, the row; and as far as where
+            if (what == 99u8) { drop choose(@t, raw choose_by(raw four_of(d, 0i64)), raw four_of(d, 4i64), raw four_of(d, 8i64)); }                                     // c
+            if (what == 100u8) { drop choose_to(@t, raw four_of(d, 0i64), raw four_of(d, 4i64)); }              // d
+            if (what == 97u8) { drop choose_all(@t); }                                                          // a
+            if (what == 108u8) { drop put_n(@o, (is (raw choose_last_output(@t)) : -2i64 : -3i64), 4i64); }     // l
+            // What is chosen: its text, and the columns in each of the rows that are seen
+            if (what == 116u8) { List<uint8>:text = raw list_init::<uint8>(64i64); drop chosen_text(@t, @text, 1048576i64); drop put_n(@o, -1i64, 4i64); drop put_all(@o, text[0i64...text.count]); }        // t
+            if (what == 104u8) {                                                                                // h
+                List<ShownRow>:rows = raw list_init::<ShownRow>(t.high);
+                drop seen_rows(@t, @rows);
+                drop put_n(@o, -1i64, 4i64);
+                drop put_n(@o, 8i64 * rows.count, 4i64);
+                int64:k = 0i64;
+                while (k < rows.count) decreases (rows.count - k) { Columns:w = raw chosen_in_row(@t, rows[k].at); drop put_n(@o, w.from, 4i64); drop put_n(@o, w.to, 4i64); k = k + 1i64; }
+            }
+            // Looking for something: begin, and go to the next or the one before. How many there are, and which one this is
+            if (what == 113u8) { drop begin_search(@t, @s, d); while (raw search_on(@t, @s, 100i64)) unbounded { } }                                                    // q
+            if (what == 110u8) { while (raw search_on(@t, @s, 100i64)) unbounded { } int64:k = raw go_to_match(@t, @s, d[0i64] != 0u8); drop put_n(@o, -1i64, 4i64); drop put_n(@o, 8i64, 4i64); drop put_n(@o, raw matches(@t, @s), 4i64); drop put_n(@o, k, 4i64); }        // n
+            // Somebody points at a cell: what there is, where it leads, and its columns in the rows that are seen. And presses it, where the last number isn't 0
+            if (what == 103u8) {                                                                                // g
+                Pointed:p = raw link_at(@t, raw four_of(d, 0i64), raw four_of(d, 4i64));
+                List<uint8>:e = raw list_init::<uint8>(64i64);
+                drop put_n(@e, is (p.kind == LinkKind.None) : 0i64 : (is (p.kind == LinkKind.Address) : 1i64 : 2i64), 4i64); drop put_n(@e, p.line, 4i64); drop put_n(@e, p.col, 4i64); drop put_all(@e, p.text[0i64...p.text.count]);
+                List<ShownRow>:rows = raw list_init::<ShownRow>(t.high);
+                drop seen_rows(@t, @rows);
+                List<TermCell>:cells = raw list_init::<TermCell>(t.cols);
+                int64:k = 0i64;
+                while (k < rows.count) decreases (rows.count - k) {
+                    drop list_clear(@cells);
+                    drop put_row(@t, rows[k].at, @cells);
+                    Columns:w = raw link_in_row(@t, @p, rows[k].at, cells[0i64...cells.count], 0i64);
+                    while (w.to > w.from) decreases (t.cols + 1i64 - w.from) { drop put_n(@e, k, 4i64); drop put_n(@e, w.from, 4i64); drop put_n(@e, w.to, 4i64); w = raw link_in_row(@t, @p, rows[k].at, cells[0i64...cells.count], w.to); }
+                    k = k + 1i64;
+                }
+                if ((raw four_of(d, 8i64)) != 0i64) { discard(raw press_link(@t, @p)); }
+                drop put_n(@o, -1i64, 4i64);
+                drop put_all(@o, e[0i64...e.count]);
+            }
+            if (what == 67u8) { if (d[0i64] == 255u8) { drop command_begins(@t); } else { drop command_ends(@t, d[0i64] => int64); } }                                                  // C
+            // A key with what it writes, the mouse, text without a key, the wheel in rows, and whether the window is used: what the program gets
+            List<uint8>:sent = raw list_init::<uint8>(64i64);
+            if (what == 107u8) {                                                                                // k
+                KeyMove:how = is (raw four_of(d, 16i64) == 0i64) : KeyMove.Press : (is (raw four_of(d, 16i64) == 1i64) : KeyMove.Repeat : KeyMove.Release);
+                drop put_key(@sent, @t, TermKey{ key: raw four_of(d, 0i64), bare: raw four_of(d, 4i64), base: raw four_of(d, 8i64), mods: raw four_of(d, 12i64), how: how }, d[20i64...d.len]);
+            }
+            if (what == 109u8) {                                                                                // m
+                MouseMove:how = is (raw four_of(d, 0i64) == 0i64) : MouseMove.Press : (is (raw four_of(d, 0i64) == 1i64) : MouseMove.Release : MouseMove.Move);
+                drop put_mouse(@sent, @t, TermMouse{ how: how, button: raw four_of(d, 4i64), x: raw four_of(d, 8i64), y: raw four_of(d, 12i64), pixel_x: raw four_of(d, 16i64), pixel_y: raw four_of(d, 20i64), mods: raw four_of(d, 24i64) });
+            }
+            if (what == 105u8) { drop put_written(@sent, @t, d); }                                              // i
+            if (what == 119u8) { discard(raw put_wheel_keys(@sent, @t, (raw four_of(d, 0i64)) - 1000000i64)); } // w
+            if (what == 111u8) { drop put_focus(@sent, @t, d[0i64] != 0u8); if (d[0i64] == 0u8) { drop no_keys_held(@t); } }                                                            // o
+            if (what == 120u8) { List<uint8>:e = raw list_init::<uint8>(64i64); drop put_pictures(@t, @e); drop put_n(@o, -1i64, 4i64); drop put_all(@o, e[0i64...e.count]); }                     // x
+            if (what == 122u8) { t.cell_width = raw four_of(d, 0i64); t.cell_height = raw four_of(d, 4i64); }   // z
+            if ((what == 107u8) || (what == 109u8) || (what == 105u8) || (what == 119u8) || (what == 111u8)) { drop put_n(@o, -1i64, 4i64); drop put_all(@o, sent[0i64...sent.count]); }
+        }
+        drop answer(@out, 0i64, 0i64, 0i64, 0i64, o[0i64...o.count]);
+    }
+    drop say_out(@out);
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds, IntOverflow, CastRange, DivByZero, DivOverflow, ShiftRange, LimitViolated, DecreasesViolated, HeapOom, HeapBadRequest, StackExhausted, MachineFault, Unreachable, WildLeak) { exit 90i32; },
+        (*) { exit 99i32; }
+    }
+};

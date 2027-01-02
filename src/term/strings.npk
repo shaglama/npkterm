@@ -1,0 +1,272 @@
+mod:strings;
+
+// What the strings mean: OSC for titles, colours, folders, links, the clipboard and the marks of a shell, and DCS for what a program asks. What isn't here is read and does nothing.
+use "../../../npkgui/src/system/os_files.npk".{add_all, same_text};
+use "../contracts/term_types.npk".*;
+use "../parser/paste.npk".*;
+use "../parser/vt_parser.npk".*;
+use "../protocols/base64.npk".*;
+use "./answers.npk".*;
+use "./looks.npk".*;
+use "./page.npk".*;
+use "./term_state.npk".*;
+use "./words.npk".*;
+
+// --- Parts of a text
+func:is_digit = bool(uint8:c) pure never fails { pass (c >= 48u8) && (c <= 57u8); };
+// A number of at most nine digits that fills all of `b`, or -1
+func:number_of = int64(fixed uint8[]:b) never fails {
+    if ((b.len == 0i64) || (b.len > 9i64)) { pass -1i64; }
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { if (!(raw is_digit(b[i]))) { pass -1i64; } v = (v * 10i64) + ((b[i] => int64) - 48i64); i = i + 1i64; }
+    pass v;
+};
+// Where the next `c` is from `from` on, or the end
+func:next_of = int64(fixed uint8[]:b, int64:from, uint8:c) never fails { int64:i = from; while (i < b.len) decreases (b.len - i) { if (b[i] == c) { break; } i = i + 1i64; } pass i; };
+func:begins_with = bool(fixed uint8[]:b, string:w) never fails { fixed uint8[]:o = string_bytes(w); if (b.len < o.len) { pass false; } pass (raw same_text(b[0i64...o.len], o)); };
+func:hex_of = int64(uint8:c) pure never fails {
+    if ((c >= 48u8) && (c <= 57u8)) { pass (c => int64) - 48i64; }
+    if ((c >= 97u8) && (c <= 102u8)) { pass (c => int64) - 87i64; }
+    if ((c >= 65u8) && (c <= 70u8)) { pass (c => int64) - 55i64; }
+    pass -1i64;
+};
+func:hex_number = int64(fixed uint8[]:b) never fails {
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { int64:h = raw hex_of(b[i]); if (h < 0i64) { pass -1i64; } v = (v << 4i64) | h; i = i + 1i64; }
+    pass v;
+};
+
+// --- Colours as X has them: rgb:r/g/b with one to four digits each, and #rgb with as many for each, where those that are missing are 0. -1 for anything else
+pub func:parse_color = int64(fixed uint8[]:b) never fails {
+    if (raw begins_with(b, "rgb:")) {
+        int64:color = 0i64;
+        int64:at = 4i64;
+        int64:k = 0i64;
+        while (k < 3i64) decreases (3i64 - k) {
+            int64:to = raw next_of(b, at, 47u8);
+            int64:n = to - at;
+            if ((n < 1i64) || (n > 4i64) || ((k < 2i64) == (to == b.len))) { pass -1i64; }
+            int64:v = raw hex_number(b[at...to]);
+            if (v < 0i64) { pass -1i64; }
+            int64:most = (1i64 << (4i64 * n)) - 1i64;
+            color = (color << 8i64) | (((v * 510i64) + most) / (2i64 * most));
+            at = to + 1i64;
+            k = k + 1i64;
+        }
+        pass color;
+    }
+    if (b.len < 1i64) { pass -1i64; }
+    int64:n = (b.len - 1i64) / 3i64;
+    if ((b[0i64] != 35u8) || (n < 1i64) || (n > 4i64) || (b.len != (3i64 * n) + 1i64)) { pass -1i64; }
+    int64:color = 0i64;
+    int64:k = 0i64;
+    while (k < 3i64) decreases (3i64 - k) {
+        int64:v = raw hex_number(b[1i64 + (k * n)...1i64 + ((k + 1i64) * n)]);
+        if (v < 0i64) { pass -1i64; }
+        color = (color << 8i64) | (is (n == 1i64) : v << 4i64 : v >> (4i64 * (n - 2i64)));
+        k = k + 1i64;
+    }
+    pass color;
+};
+func:set_color = NIL(Terminal->:t, int64:n, uint32:c) never fails { if (t.colors[n] != c) { t.colors[n] = c; t.colors_stamp = t.colors_stamp + 1i64; } pass NIL; };
+// One colour: a question, or another one. `n` is its number in `colors`
+func:color_asked = NIL(Terminal->:t, int64:n, fixed uint8[]:spec, bool:bell) never fails {
+    if (spec.len == 1i64) { if (spec[0i64] == 63u8) { drop report_color(t, n, bell); pass NIL; } }
+    int64:c = raw parse_color(spec);
+    if (c >= 0i64) { drop set_color(t, n, c =>! uint32); }
+    pass NIL;
+};
+func:palette_asked = NIL(Terminal->:t, fixed uint8[]:b, bool:bell) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        int64:m = raw next_of(b, i, 59u8);
+        if (m >= b.len) { pass NIL; }
+        int64:to = raw next_of(b, m + 1i64, 59u8);
+        int64:n = raw number_of(b[i...m]);
+        if ((n >= 0i64) && (n < 256i64)) { drop color_asked(t, n, b[m + 1i64...to], bell); }
+        i = to + 1i64;
+    }
+    pass NIL;
+};
+// OSC 10 and its neighbours: each further colour is for the next number
+func:plain_asked = NIL(Terminal->:t, int64:first, fixed uint8[]:b, bool:bell) never fails {
+    int64:i = 0i64;
+    int64:n = first;
+    while ((i <= b.len) && (n <= 12i64)) decreases (b.len + 1i64 - i) {
+        int64:to = raw next_of(b, i, 59u8);
+        drop color_asked(t, n + 246i64, b[i...to], bell);
+        n = n + 1i64;
+        i = to + 1i64;
+    }
+    pass NIL;
+};
+func:palette_back = NIL(Terminal->:t, fixed uint8[]:b) never fails {
+    int64:i = 0i64;
+    if (b.len == 0i64) { while (i < 256i64) decreases (256i64 - i) { drop set_color(t, i, t.first_colors[i]); i = i + 1i64; } pass NIL; }
+    while (i < b.len) decreases (b.len - i) {
+        int64:to = raw next_of(b, i, 59u8);
+        int64:n = raw number_of(b[i...to]);
+        if ((n >= 0i64) && (n < 256i64)) { drop set_color(t, n, t.first_colors[n]); }
+        i = to + 1i64;
+    }
+    pass NIL;
+};
+
+// --- Titles, folders and links
+func:set_title = NIL(Terminal->:t, fixed uint8[]:b) never fails {
+    drop list_clear(@t.title);
+    drop clean_text(@t.title, b, CleanFor.OneLine, MOST_TITLE);
+    drop tell(t, TermEventKind.Title, t.title[0i64...t.title.count], 0i64, 0i64);
+    pass NIL;
+};
+// file://host/path: where the path begins, when the host is this machine or isn't there, and -1 otherwise. A name is only compared, and never looked up
+func:own_path = int64(Terminal->:t, fixed uint8[]:b) never fails {
+    if (!(raw begins_with(b, "file://"))) { pass -1i64; }
+    int64:at = raw next_of(b, 7i64, 47u8);
+    if (at >= b.len) { pass -1i64; }
+    fixed uint8[]:host = b[7i64...at];
+    if ((host.len == 0i64) || (raw same_text(host, string_bytes("localhost"))) || ((t.host.count > 0i64) && (raw same_text(host, t.host[0i64...t.host.count])))) { pass at; }
+    pass -1i64;
+};
+func:set_folder = NIL(Terminal->:t, fixed uint8[]:b) never fails {
+    int64:i = raw own_path(t, b);
+    if ((i < 0i64) || (b.len > 8192i64)) { pass NIL; }
+    List<uint8>:path = raw list_init::<uint8>(b.len);
+    while (i < b.len) decreases (b.len - i) {
+        uint8:c = b[i];
+        if ((c == 37u8) && (i + 2i64 < b.len)) { int64:v = raw hex_number(b[i + 1i64...i + 3i64]); if (v >= 0i64) { c = v =>! uint8; i = i + 2i64; } }
+        // A folder can be called anything, but not this
+        if ((c < 32u8) || (c == 127u8)) { pass NIL; }
+        drop list_push(@path, c);
+        i = i + 1i64;
+    }
+    t.folder = move(path);
+    drop tell(t, TermEventKind.Folder, t.folder[0i64...t.folder.count], 0i64, 0i64);
+    pass NIL;
+};
+// What a link may be: nobody is asked to open anything else
+pub func:is_good_link = bool(Terminal->:t, fixed uint8[]:b) never fails {
+    if ((b.len == 0i64) || (b.len > MOST_LINK)) { pass false; }
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { if ((b[i] <= 32u8) || (b[i] >= 127u8)) { pass false; } i = i + 1i64; }
+    if ((raw begins_with(b, "https://")) || (raw begins_with(b, "http://")) || (raw begins_with(b, "mailto:"))) { pass true; }
+    pass (raw own_path(t, b)) >= 0i64;
+};
+func:set_link = NIL(Terminal->:t, fixed uint8[]:b) never fails {
+    int64:m = raw next_of(b, 0i64, 59u8);
+    if (m >= b.len) { pass NIL; }
+    fixed uint8[]:address = b[m + 1i64...b.len];
+    int64:from = 0i64; int64:to = 0i64;
+    int64:i = 0i64;
+    while (i < m) decreases (m - i) {
+        int64:stop = raw next_of(b[0i64...m], i, 58u8);
+        if (raw begins_with(b[i...stop], "id=")) { from = i + 3i64; to = stop; }
+        i = stop + 1i64;
+    }
+    if (to - from > MOST_LINK_ID) { from = 0i64; to = 0i64; }
+    t.at.link = is (raw is_good_link(t, address)) : raw intern_link(@t.extras, address, b[from...to]) : 0i64;
+    drop choose_extra(t);
+    pass NIL;
+};
+
+// --- The clipboard
+func:clipboard_asked = NIL(Terminal->:t, fixed uint8[]:b) never fails {
+    int64:m = raw next_of(b, 0i64, 59u8);
+    if ((m >= b.len) || !t.focused) { pass NIL; }
+    // c is the clipboard, and p and s are what is chosen with the mouse. Nothing is the clipboard, too
+    int64:which = -1i64;
+    if (m == 0i64) { which = 0i64; }
+    int64:i = 0i64;
+    while ((i < m) && (which < 0i64)) decreases (m - i) { if (b[i] == 99u8) { which = 0i64; } if ((b[i] == 112u8) || (b[i] == 115u8)) { which = 1i64; } i = i + 1i64; }
+    if (which < 0i64) { pass NIL; }
+    fixed uint8[]:data = b[m + 1i64...b.len];
+    if (data.len == 1i64) { if (data[0i64] == 63u8) { if (t.may_read) { drop tell(t, TermEventKind.Ask, string_bytes(""), which, 0i64); } pass NIL; } }
+    List<uint8>:bytes = raw list_init::<uint8>((data.len / 4i64) * 3i64);
+    if (!(raw from_base64(@bytes, data))) { pass NIL; }
+    List<uint8>:text = raw list_init::<uint8>(bytes.count);
+    drop clean_text(@text, bytes[0i64...bytes.count], CleanFor.Clipboard, MOST_COPY);
+    drop tell(t, TermEventKind.Copy, text[0i64...text.count], which, 0i64);
+    pass NIL;
+};
+// The host gives what was asked for, after somebody has said that it may
+pub func:give_clipboard = NIL(Terminal->:t, fixed uint8[]:b, int64:which) never fails {
+    if (!t.may_read || (b.len > MOST_COPY)) { pass NIL; }
+    string:head = is (which == 1i64) : "\x1b]52;p;" : "\x1b]52;c;";
+    drop add_all(@t.answers, string_bytes(head));
+    drop put_base64(@t.answers, b);
+    drop add_all(@t.answers, string_bytes("\x1b\\"));
+    pass NIL;
+};
+
+// --- OSC 133: where a prompt, what somebody writes and what a command says begin, and how it has ended
+func:last_prompt = int64(Page->:p, int64:y) never fails {
+    int64:k = (p.count - p.high) + y;
+    while (k >= 0i64) decreases k { int64:r = raw place_in_ring(p, k); if ((p.rows[r].flags & ROW_PROMPT) != 0i64) { pass r; } k = k - 1i64; }
+    pass -1i64;
+};
+func:shell_mark = NIL(Terminal->:t, fixed uint8[]:b) never fails {
+    if (b.len == 0i64) { pass NIL; }
+    if (b.len > 1i64) { if (b[1i64] != 59u8) { pass NIL; } }
+    fixed uint8[]:rest = b[(is (b.len > 2i64) : 2i64 : b.len)...b.len];
+    Page->:p = raw page_of(t);
+    int64:row = raw screen_row(p, t.at.y);
+    uint16:kind = 0u16;
+    int64:flag = 0i64;
+    if (b[0i64] == 65u8) {
+        kind = KIND_PROMPT;
+        // The prompt of a second row isn't another command
+        if (!((raw same_text(rest, string_bytes("k=s"))) || (raw same_text(rest, string_bytes("k=c"))))) { flag = ROW_PROMPT; }
+    }
+    else if (b[0i64] == 66u8) { kind = KIND_INPUT; flag = ROW_INPUT; }
+    else if (b[0i64] == 67u8) { flag = ROW_OUTPUT; }
+    else if (b[0i64] == 68u8) {
+        // Nothing behind it is what the command has said, also where no prompt follows
+        kind = KIND_PROMPT;
+        flag = ROW_DONE;
+        int64:code = raw number_of(rest[0i64...raw next_of(rest, 0i64, 59u8)]);
+        if (code >= 0i64) {
+            // It belongs to the prompt that the command was written behind, or to where it has ended when that is packed away already
+            int64:own = raw last_prompt(p, t.at.y);
+            if (own < 0i64) { own = row; }
+            p.rows[own].code = code;
+            p.rows[own].flags = p.rows[own].flags | ROW_HAS_CODE;
+        }
+        drop tell(t, TermEventKind.Done, string_bytes(""), code, 0i64);
+    }
+    else { pass NIL; }
+    t.at.pen.look = (t.at.pen.look & ~KINDS) | kind;
+    p.rows[row].flags = p.rows[row].flags | flag;
+    drop mark_row(t, row);
+    pass NIL;
+};
+// The same for a program around the terminal that starts a command itself, where no shell says anything: a command begins to speak, and it has ended with this code
+pub func:command_begins = NIL(Terminal->:t) never fails { drop shell_mark(t, string_bytes("C")); pass NIL; };
+pub func:command_ends = NIL(Terminal->:t, int64:code) never fails { string:s = `D;&{code}`; drop shell_mark(t, string_bytes(s)); pass NIL; };
+
+pub func:do_osc = NIL(Terminal->:t, fixed uint8[]:b, bool:bell) never fails {
+    int64:m = raw next_of(b, 0i64, 59u8);
+    int64:n = raw number_of(b[0i64...m]);
+    fixed uint8[]:rest = b[(is (m < b.len) : m + 1i64 : b.len)...b.len];
+    if ((n == 0i64) || (n == 2i64)) { if (m < b.len) { drop set_title(t, rest); } }
+    else if (n == 4i64) { drop palette_asked(t, rest, bell); }
+    else if (n == 7i64) { drop set_folder(t, rest); }
+    else if (n == 8i64) { drop set_link(t, rest); }
+    else if ((n >= 10i64) && (n <= 12i64)) { if (m < b.len) { drop plain_asked(t, n, rest, bell); } }
+    else if (n == 52i64) { drop clipboard_asked(t, rest); }
+    else if (n == 104i64) { drop palette_back(t, rest); }
+    else if ((n >= 110i64) && (n <= 112i64)) { drop set_color(t, n + 146i64, t.first_colors[n + 146i64]); }
+    else if (n == 133i64) { drop shell_mark(t, rest); }
+    pass NIL;
+};
+pub func:do_dcs = NIL(Terminal->:t, VtSequence->:q, fixed uint8[]:b) never fails {
+    if ((q.last != 113u8) || (q.second != 0u8) || (q.mark != 0u8)) { pass NIL; }
+    if (q.middle == 36u8) { drop report_setting(t, b); }                // $ q
+    if (q.middle == 43u8) {                                             // + q
+        int64:i = 0i64;
+        int64:left = 32i64;
+        while ((i <= b.len) && (left > 0i64)) decreases left { int64:to = raw next_of(b, i, 59u8); drop report_capability(t, b[i...to]); i = to + 1i64; left = left - 1i64; }
+    }
+    pass NIL;
+};

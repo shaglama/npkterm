@@ -1,0 +1,380 @@
+mod:term_app;
+
+// The terminal as a program: windows with tabs, and in each tab a shell. What runs in them goes on while nobody looks at it.
+use "../../../npkgui/src/api/npkgui_api.npk".*;
+use "../../../npkgui/src/system/os_files.npk".{add_all, same_text};
+use "../contracts/term_types.npk".*;
+use "../pty/pty_session.npk".*;
+use "../term/term_state.npk".{event_text};
+use "../term/terminal.npk".{feed_terminal};
+use "../widget/shell_pane.npk".*;
+use "../widget/terminal_pane.npk".*;
+use "../widget/terminal_view.npk".{TermUsed, events_are_done};
+use "./term_wishes.npk".*;
+
+pub struct:TermTab = {
+    ShellPane:shell; int64:id; bool:open;       // a tab that is shut stays here until what ran in it has ended
+    bool:rang;                                  // the bell, and nobody has looked at it since
+    List<uint8>:name;                           // what the program in it calls itself, or else what it is
+};
+pub struct:TermWindow = { int64:number; bool:open; List<int64>:tabs; int64:at; bool:looks; List<uint8>:title; };          // which of the program's tabs, the one that is seen, whether its terminal should have the keyboard, and what the desktop has been told that it is called
+// What somebody is asked about: a tab that is to be shut, or a whole window, while something runs there
+enum:AskedAbout = { Nothing; Tab; Window; };
+pub struct:TermApp = {
+    List<TermTab>:tabs; List<TermWindow>:windows; int64:next_id;
+    TermWishes:wishes; bool:prefers; List<uint8>:font; bool:changed;      // the preferences are open, and what is in their field for the font
+    string:title;                               // what every window is called when somebody has said so
+    AskedAbout:asked; int64:asked_window; int64:asked_tab;
+};
+// With one window, and in it what `first` says
+pub func:term_app = TermApp(move PtySpawnSpec:first, string:title, move TermWishes:wishes) never fails {
+    TermApp:a = TermApp{ tabs: raw list_init::<TermTab>(4i64), windows: raw list_init::<TermWindow>(2i64), next_id: 1i64, wishes: move(wishes), prefers: false, font: raw list_init::<uint8>(32i64), changed: false,
+                         title: string_concat(title, ""), asked: AskedAbout.Nothing, asked_window: 0i64, asked_tab: 0i64 };
+    int64:w = raw put_window(@a, 0i64);
+    int64:k = raw put_tab(@a, move(first));
+    a.tabs[k].shell.fits = true;
+    drop list_push(@a.windows[w].tabs, k);
+    pass move(a);
+};
+func:last_part = Cut(fixed uint8[]:path) never fails {
+    int64:from = path.len;
+    while (from > 0i64) decreases from { if (path[from - 1i64] == 47u8) { break; } from = from - 1i64; }
+    pass Cut{ from: from, to: path.len };
+};
+struct:Cut = { int64:from; int64:to; };
+// --- Tabs
+func:put_tab = int64(TermApp->:a, move PtySpawnSpec:what) never fails {
+    TermLimits:l = USUAL_LIMITS;
+    l.cold_lines = a.wishes.lines;
+    l.cold_bytes = is (a.wishes.lines <= 100000i64) : 67108864i64 : (a.wishes.lines / 100000i64) * 67108864i64;
+    List<uint8>:name = raw list_init::<uint8>(32i64);
+    Cut:c = raw last_part(string_bytes(what.program));
+    if (c.to > c.from) { drop add_all(@name, string_bytes(what.program)[c.from...c.to]); } else { drop add_all(@name, string_bytes("Terminal")); }
+    TermTab:t = TermTab{ shell: raw new_shell_pane(move(what), raw copy_look(@a.wishes.look), l), id: a.next_id, open: true, rang: false, name: move(name) };
+    a.next_id = a.next_id + 1i64;
+    int64:i = 0i64;
+    while (i < a.tabs.count) decreases (a.tabs.count - i) { if (!a.tabs[i].open && (raw is_over_now(@a.tabs[i].shell))) { break; } i = i + 1i64; }
+    if (i < a.tabs.count) { a.tabs[i] = move(t); } else { drop list_push(@a.tabs, move(t)); }
+    pass i;
+};
+func:window_with = int64(TermApp->:a, int64:number) never fails { int64:i = 0i64; while (i < a.windows.count) decreases (a.windows.count - i) { if (a.windows[i].open && (a.windows[i].number == number)) { pass i; } i = i + 1i64; } pass -1i64; };
+func:put_window = int64(TermApp->:a, int64:number) never fails {
+    TermWindow:w = TermWindow{ number: number, open: true, tabs: raw list_init::<int64>(4i64), at: 0i64, looks: true, title: raw list_init::<uint8>(32i64) };
+    int64:i = 0i64;
+    while (i < a.windows.count) decreases (a.windows.count - i) { if (!a.windows[i].open) { break; } i = i + 1i64; }
+    if (i < a.windows.count) { a.windows[i] = move(w); } else { drop list_push(@a.windows, move(w)); }
+    pass i;
+};
+func:go_to_tab = NIL(Ui->:ui, TermApp->:a, int64:w, int64:at) never fails {
+    if ((at < 0i64) || (at >= a.windows[w].tabs.count)) { pass NIL; }
+    a.windows[w].at = at;
+    a.windows[w].looks = true;
+    a.tabs[a.windows[w].tabs[at]].rang = false;
+    ui.again = true;
+    pass NIL;
+};
+// The folder of what somebody looks at, for a new tab that begins there
+func:folder_here = string(TermApp->:a, int64:w) never fails {
+    if (a.windows[w].tabs.count == 0i64) { pass ""; }
+    int64:k = a.windows[w].tabs[a.windows[w].at];
+    pass (raw front_folder(@a.tabs[k].shell.pty));
+};
+func:add_tab = NIL(Ui->:ui, TermApp->:a, int64:w, string:folder) never fails {
+    PtySpawnSpec:what = raw usual_shell(80i64, 24i64);
+    string:f = string_concat(folder, "");
+    what.folder = move(f);
+    int64:k = raw put_tab(a, move(what));
+    int64:at = is (a.windows[w].tabs.count == 0i64) : 0i64 : a.windows[w].at + 1i64;
+    drop list_push(@a.windows[w].tabs, k);
+    int64:i = a.windows[w].tabs.count - 1i64;
+    while (i > at) decreases i { a.windows[w].tabs[i] = a.windows[w].tabs[i - 1i64]; i = i - 1i64; }
+    a.windows[w].tabs[at] = k;
+    drop go_to_tab(ui, a, w, at);
+    pass NIL;
+};
+func:shut_tab = NIL(Ui->:ui, TermApp->:a, int64:w, int64:at) never fails {
+    if ((at < 0i64) || (at >= a.windows[w].tabs.count)) { pass NIL; }
+    int64:k = a.windows[w].tabs[at];
+    a.tabs[k].open = false;
+    drop leave_shell(ui, @a.tabs[k].shell);
+    int64:i = at;
+    while (i + 1i64 < a.windows[w].tabs.count) decreases (a.windows[w].tabs.count - i) { a.windows[w].tabs[i] = a.windows[w].tabs[i + 1i64]; i = i + 1i64; }
+    drop list_truncate(@a.windows[w].tabs, a.windows[w].tabs.count - 1i64);
+    if ((a.windows[w].at > at) || (a.windows[w].at >= a.windows[w].tabs.count)) { a.windows[w].at = is (a.windows[w].at > 0i64) : a.windows[w].at - 1i64 : 0i64; }
+    a.windows[w].looks = true;
+    ui.again = true;
+    if (a.windows[w].tabs.count == 0i64) { a.windows[w].open = false; drop close_window(ui, false); }
+    pass NIL;
+};
+func:is_working = bool(TermApp->:a, int64:w, int64:at) never fails { int64:k = a.windows[w].tabs[at]; pass (raw is_busy(@a.tabs[k].shell.pty)); };
+func:ask_to_shut = NIL(Ui->:ui, TermApp->:a, int64:w, int64:at) never fails {
+    if ((at < 0i64) || (at >= a.windows[w].tabs.count)) { pass NIL; }
+    if (!(raw is_working(a, w, at))) { drop shut_tab(ui, a, w, at); pass NIL; }
+    a.asked = AskedAbout.Tab;
+    a.asked_window = a.windows[w].number;
+    a.asked_tab = a.tabs[a.windows[w].tabs[at]].id;
+    ui.again = true;
+    pass NIL;
+};
+func:shut_all = NIL(Ui->:ui, TermApp->:a, int64:w) never fails { while (a.windows[w].open && (a.windows[w].tabs.count > 0i64)) decreases (a.windows[w].tabs.count) { drop shut_tab(ui, a, w, a.windows[w].tabs.count - 1i64); } pass NIL; };
+// Somebody wants the window gone
+func:asked_to_close = NIL(Ui->:ui, TermApp->:a, int64:w) never fails {
+    int64:i = 0i64;
+    bool:works = false;
+    while (i < a.windows[w].tabs.count) decreases (a.windows[w].tabs.count - i) { if (raw is_working(a, w, i)) { works = true; } i = i + 1i64; }
+    if (!works) { drop shut_all(ui, a, w); pass NIL; }
+    drop stay_open(ui);
+    a.asked = AskedAbout.Window;
+    a.asked_window = a.windows[w].number;
+    ui.again = true;
+    pass NIL;
+};
+func:move_tab = NIL(Ui->:ui, TermApp->:a, int64:w, int64:by) never fails {
+    int64:at = a.windows[w].at;
+    int64:to = at + by;
+    if ((to < 0i64) || (to >= a.windows[w].tabs.count)) { pass NIL; }
+    int64:k = a.windows[w].tabs[at];
+    a.windows[w].tabs[at] = a.windows[w].tabs[to];
+    a.windows[w].tabs[to] = k;
+    a.windows[w].at = to;
+    ui.again = true;
+    pass NIL;
+};
+func:open_another = NIL(Ui->:ui, TermApp->:a, int64:w) never fails {
+    int64:number = 1i64;
+    while (number < 1024i64) decreases (1024i64 - number) { if ((raw window_with(a, number)) < 0i64) { break; } number = number + 1i64; }
+    string:f = raw folder_here(a, w);
+    int64:n = raw put_window(a, number);
+    // As many columns and rows as in the one that somebody looks at
+    int64:cols = 80i64;
+    int64:high = 24i64;
+    if (a.windows[w].tabs.count > 0i64) { int64:here = a.windows[w].tabs[a.windows[w].at]; cols = a.tabs[here].shell.term.cols; high = a.tabs[here].shell.term.high; }
+    drop add_tab(ui, a, n, f);
+    int64:k = a.windows[n].tabs[0i64];
+    a.tabs[k].shell.what.cols = cols;
+    a.tabs[k].shell.what.high = high;
+    a.tabs[k].shell.fits = true;
+    drop open_window(ui, number, "Terminal", ui.width >> 6i64, ui.height >> 6i64);
+    pass NIL;
+};
+
+// --- What the programs in the tabs have said
+func:hear_tab = NIL(Ui->:ui, TermApp->:a, int64:w, int64:at) never fails {
+    int64:k = a.windows[w].tabs[at];
+    bool:seen = (a.windows[w].at == at);
+    bool:over = false;
+    int64:i = 0i64;
+    while (i < a.tabs[k].shell.term.events.count) decreases (a.tabs[k].shell.term.events.count - i) {
+        TermEvent:e = a.tabs[k].shell.term.events[i];
+        i = i + 1i64;
+        List<uint8>:text = raw list_init::<uint8>((e.to - e.from) + 1i64);
+        drop add_all(@text, raw event_text(@a.tabs[k].shell.term, e));
+        if (e.kind == TermEventKind.Title) { if (text.count > 0i64) { a.tabs[k].name = move(text); } ui.again = true; }
+        else if (e.kind == TermEventKind.Bell) { if (!seen) { a.tabs[k].rang = true; ui.again = true; } }
+        else if (e.kind == TermEventKind.Link) { drop wish(ui, WishKind.OpenLink, text[0i64...text.count], 0i64); }
+        else if (e.kind == TermEventKind.Copy) { if (!seen) { drop wish(ui, is (e.a == 1i64) : WishKind.CopyChosen : WishKind.Copy, text[0i64...text.count], 0i64); } }
+        else if (e.kind == TermEventKind.Ended) {
+            // Something that fails as soon as it begins stays there, so that somebody can read why
+            int64:ran = mono_now() - a.tabs[k].shell.began;
+            if ((ran < 2000000000i64) && (e.a != 0i64)) { string:line = `&{"\r\n"}[&{raw word(ui, "It has ended with the code")} &{e.a}]&{"\r\n"}`; drop feed_terminal(@a.tabs[k].shell.term, string_bytes(line)); ui.again = true; }
+            else { over = true; }
+        }
+    }
+    drop events_are_done(@a.tabs[k].shell.pane.view, @a.tabs[k].shell.term);
+    if (over) { drop shut_tab(ui, a, w, at); }
+    pass NIL;
+};
+
+// --- What is seen
+func:name_of = string(TermApp->:a, int64:k) never fails { fixed uint8[]:b = a.tabs[k].name[0i64...a.tabs[k].name.count]; pass string_concat(string_from_bytes(b.ptr, b.len), ""); };
+func:tab_bar = NIL(Ui->:ui, TermApp->:a, int64:w) never fails {
+    Theme:t = ui.theme;
+    Look:l = raw look(raw row_style(2i64));
+    l.role = Role.TabList;
+    l.flags = BLOCKS;
+    l.back = t.panel;
+    l.line = t.line;
+    l.box.border = Sides{ left: 0i64, top: 0i64, right: 0i64, bottom: 64i64 };
+    l.box.padding = raw sides(4i64, 0i64);
+    l.box.shrink = 0i64;
+    string:every = raw word(ui, "Terminals");
+    drop named(ui, "tabs");
+    discard(raw open_box(ui, l));
+    drop name_node(ui, raw open_node(ui), string_bytes(every));
+    int64:chosen = -1i64;
+    int64:shuts = -1i64;
+    int64:i = 0i64;
+    while (i < a.windows[w].tabs.count) decreases (a.windows[w].tabs.count - i) {
+        int64:k = a.windows[w].tabs[i];
+        bool:mine = (a.windows[w].at == i);
+        drop numbered(ui, a.tabs[k].id);
+        int64:own = raw coming_key(ui);
+        Look:b = raw look(raw row_style(4i64));
+        b.flags = CLICKS | BLOCKS | KEEPS_FOCUS;
+        b.role = Role.Tab;
+        b.state = is (mine) : STATE_CHOSEN : 0i64;
+        b.box.across = Place.Center;
+        b.box.grow = 65536i64;
+        b.box.basis = raw px(0i64);
+        b.box.least_w = raw px(64i64);
+        b.box.most_w = raw px(260i64);
+        b.box.padding = Sides{ left: 640i64, top: 128i64, right: 256i64, bottom: 0i64 };
+        b.box.border = Sides{ left: 0i64, top: 0i64, right: 0i64, bottom: 128i64 };
+        b.line = is (mine) : t.accent_text : 0u32;
+        b.back = is (!mine && (raw is_hovered(ui, own))) : t.hover : 0u32;
+        discard(raw open_box(ui, b));
+        string:s = raw name_of(a, k);
+        string:full = is (a.tabs[k].rang) : `&{s}, &{raw word(ui, "the bell has rung")}` : string_concat(s, "");
+        drop name_node(ui, raw open_node(ui), string_bytes(full));
+        if (a.tabs[k].rang) { drop icon(ui, "bell", 14i64, t.accent_text); }
+        TextLook:x = raw text_look(ui);
+        x.wrap = TextWrap.None;
+        x.overflow = TextOverflow.EllipsisStart;
+        x.most_lines = 1i64;
+        x.color = is (mine) : t.text : t.soft;
+        x.look.box.grow = 65536i64;
+        x.look.box.basis = raw px(0i64);
+        x.look.box.least_w = raw px(0i64);
+        int64:n = raw put_text(ui, string_bytes(s), x);
+        ui.nodes[n].role = Role.None;
+        if (raw icon_button(ui, "close", raw word(ui, "Close this terminal"))) { shuts = i; }
+        drop close_box(ui);
+        if (raw was_clicked(ui, own)) { chosen = i; }
+        if ((ui.clicked == own) && (ui.clicked_button == BUTTON_MIDDLE)) { shuts = i; }
+        drop tip(ui, own, string_bytes(s));
+        i = i + 1i64;
+    }
+    bool:more = raw icon_button(ui, "plus", raw word(ui, "New terminal"));
+    drop close_box(ui);
+    if (chosen >= 0i64) { drop go_to_tab(ui, a, w, chosen); }
+    if (shuts >= 0i64) { drop ask_to_shut(ui, a, w, shuts); }
+    if (more) { string:f = raw folder_here(a, w); drop add_tab(ui, a, w, f); }
+    pass NIL;
+};
+func:question = NIL(Ui->:ui, TermApp->:a, int64:w) never fails {
+    bool:shown = (a.asked != AskedAbout.Nothing) && (a.asked_window == a.windows[w].number);
+    bool:all = a.asked == AskedAbout.Window;
+    bool:before = shown;
+    if (!(raw open_dialog(ui, is (all) : raw word(ui, "Close this window?") : raw word(ui, "Close this terminal?"), 420i64, @shown))) { if (before) { a.asked = AskedAbout.Nothing; } pass NIL; }
+    drop label(ui, raw word(ui, "Something still runs in it, and will be ended."));
+    bool:yes = false;
+    drop dialog_buttons(ui);
+        if (raw button(ui, raw word(ui, "Cancel"))) { shown = false; }
+        if (raw danger_button(ui, raw word(ui, "Close"))) { shown = false; yes = true; }
+    drop close_box(ui);
+    drop close_dialog(ui);
+    if (!shown) { a.asked = AskedAbout.Nothing; ui.again = true; }
+    if (yes && all) { drop shut_all(ui, a, w); }
+    if (yes && !all) {
+        int64:i = 0i64;
+        while (i < a.windows[w].tabs.count) decreases (a.windows[w].tabs.count - i) { if (a.tabs[a.windows[w].tabs[i]].id == a.asked_tab) { drop shut_tab(ui, a, w, i); break; } i = i + 1i64; }
+    }
+    pass NIL;
+};
+// Every terminal looks like this from now on
+func:use_wishes = NIL(TermApp->:a) never fails { int64:i = 0i64; while (i < a.tabs.count) decreases (a.tabs.count - i) { a.tabs[i].shell.pane.view.wants = raw copy_look(@a.wishes.look); i = i + 1i64; } pass NIL; };
+func:open_preferences = NIL(Ui->:ui, TermApp->:a) never fails { a.prefers = true; drop list_clear(@a.font); drop add_all(@a.font, string_bytes(a.wishes.look.families)); ui.again = true; pass NIL; };
+func:preferences = NIL(Ui->:ui, TermApp->:a) never fails {
+    bool:shown = a.prefers;
+    if (!(raw open_dialog(ui, raw word(ui, "Preferences"), 460i64, @shown))) { if (a.prefers) { a.prefers = false; } pass NIL; }
+    bool:other = false;
+    drop hint(ui, raw word(ui, "Font"));
+    if (raw text_field(ui, raw word(ui, "Font"), "monospace", @a.font)) { fixed uint8[]:b = a.font[0i64...a.font.count]; string:f = is (b.len > 0i64) : string_concat(string_from_bytes(b.ptr, b.len), "") : string_concat("monospace", ""); a.wishes.look.families = move(f); other = true; }
+    string:size = `&{raw word(ui, "Size")}: &{a.wishes.look.size}`;
+    drop hint(ui, size);
+    if (raw slider(ui, raw word(ui, "Size"), @a.wishes.look.size, 6i64, 36i64, 1i64)) { other = true; }
+    string:high = `&{raw word(ui, "Height of a line")}: &{a.wishes.look.leading / 10i64} %`;
+    drop hint(ui, high);
+    if (raw slider(ui, raw word(ui, "Height of a line"), @a.wishes.look.leading, 800i64, 2000i64, 50i64)) { other = true; }
+    if (raw switch_box(ui, raw word(ui, "Colours of the window"), @a.wishes.look.own_colors)) { other = true; }
+    if (raw switch_box(ui, raw word(ui, "Bold text is brighter"), @a.wishes.look.bold_is_bright)) { other = true; }
+    if (raw switch_box(ui, raw word(ui, "Copy what is selected at once"), @a.wishes.look.copies)) { other = true; }
+    if (raw switch_box(ui, raw word(ui, "Ask before several lines are pasted"), @a.wishes.look.asks)) { other = true; }
+    drop dialog_buttons(ui);
+        if (raw main_button(ui, raw word(ui, "Done"))) { shown = false; }
+    drop close_box(ui);
+    drop close_dialog(ui);
+    if (other) { drop use_wishes(a); a.changed = true; ui.again = true; }
+    if (!shown) {
+        a.prefers = false;
+        ui.again = true;
+        if (a.changed) { a.changed = false; if (!(raw save_wishes(@a.wishes))) { drop notify(ui, raw word(ui, "The preferences can't be written."), NOTE_BAD); } }
+    }
+    pass NIL;
+};
+func:take_shortcuts = NIL(Ui->:ui, TermApp->:a, int64:w) never fails {
+    if (raw shortcut(ui, "Ctrl+Shift+T")) { string:f = raw folder_here(a, w); drop add_tab(ui, a, w, f); }
+    if (raw shortcut(ui, "Ctrl+Shift+N")) { drop open_another(ui, a, w); }
+    if (raw shortcut(ui, "Ctrl+Shift+W")) { drop ask_to_shut(ui, a, w, a.windows[w].at); pass NIL; }
+    if (raw shortcut(ui, "Ctrl+Shift+Q")) { drop close_window(ui, true); }
+    if (raw shortcut(ui, "Ctrl+,")) { drop open_preferences(ui, a); }
+    if (raw shortcut(ui, "F11")) { drop wish(ui, WishKind.FullScreen, string_bytes(""), 0i64); }
+    int64:n = a.windows[w].tabs.count;
+    if (n < 2i64) { pass NIL; }
+    int64:at = a.windows[w].at;
+    if ((raw shortcut(ui, "Ctrl+PageDown")) || (raw shortcut(ui, "Ctrl+Tab"))) { drop go_to_tab(ui, a, w, (at + 1i64) % n); }
+    if ((raw shortcut(ui, "Ctrl+PageUp")) || (raw shortcut(ui, "Ctrl+Shift+Tab"))) { drop go_to_tab(ui, a, w, (at + n - 1i64) % n); }
+    if (raw shortcut(ui, "Ctrl+Shift+PageDown")) { drop move_tab(ui, a, w, 1i64); }
+    if (raw shortcut(ui, "Ctrl+Shift+PageUp")) { drop move_tab(ui, a, w, -1i64); }
+    int64:k = ui.event.base_key;
+    if (ui.key_there && ((ui.event.mods & MOD_ALL) == MOD_ALT) && (k >= 49i64) && (k <= 57i64)) { ui.key_there = false; drop go_to_tab(ui, a, w, is (k == 57i64) : n - 1i64 : k - 49i64); }
+    pass NIL;
+};
+impl:TermApp:Program = {
+    func:view = NIL(TermApp->:self, Ui->:ui) never fails {
+        int64:w = raw window_with(self, ui.window);
+        if (w < 0i64) { pass NIL; }
+        if (ui.event.kind == UiEventKind.CloseAsked) { drop asked_to_close(ui, self, w); }
+        if (self.windows[w].open) { drop take_shortcuts(ui, self, w); }
+        int64:i = self.windows[w].tabs.count - 1i64;
+        while (self.windows[w].open && (i >= 0i64)) decreases i { if (i < self.windows[w].tabs.count) { drop hear_tab(ui, self, w, i); } i = i - 1i64; }
+        if (!self.windows[w].open) { pass NIL; }
+        int64:n = self.windows[w].tabs.count;
+        string:title = is (string_bytes(self.title).len > 0i64) : string_concat(self.title, "") : raw name_of(self, self.windows[w].tabs[self.windows[w].at]);
+        if (!(raw same_text(string_bytes(title), self.windows[w].title[0i64...self.windows[w].title.count]))) { drop list_clear(@self.windows[w].title); drop add_all(@self.windows[w].title, string_bytes(title)); drop wish(ui, WishKind.Title, string_bytes(title), 0i64); }
+        drop title_bar(ui, title, raw frame_of(ui));
+        if (n > 1i64) { drop tab_bar(ui, self, w); }
+        if (!self.windows[w].open) { pass NIL; }
+        int64:k = self.windows[w].tabs[self.windows[w].at];
+        drop numbered(ui, self.tabs[k].id);
+        drop fill_column(ui, 0i64);
+            TermUsed:u = raw shell_pane(ui, raw word(ui, "Terminal"), @self.tabs[k].shell);
+            if (raw open_pane_menu(ui, @self.tabs[k].shell.pane, @self.tabs[k].shell.term)) {
+                drop menu_line(ui);
+                if (raw menu_item(ui, "plus", raw word(ui, "New terminal"), "Ctrl+Shift+T")) { string:f = raw folder_here(self, w); drop add_tab(ui, self, w, f); }
+                if (raw menu_item(ui, "window", raw word(ui, "New window"), "Ctrl+Shift+N")) { drop open_another(ui, self, w); }
+                if (raw menu_item(ui, "settings", raw word(ui, "Preferences"), "Ctrl+,")) { drop open_preferences(ui, self); }
+                if (raw menu_item(ui, "close", raw word(ui, "Close this terminal"), "Ctrl+Shift+W")) { drop ask_to_shut(ui, self, w, self.windows[w].at); }
+                drop close_menu(ui);
+            }
+        drop close_box(ui);
+        if (self.windows[w].looks) { self.windows[w].looks = false; drop give_focus(ui, u.key); }
+        i = 0i64;
+        while (i < self.tabs.count) decreases (self.tabs.count - i) { if (!self.tabs[i].open) { drop shell_wakes(ui, @self.tabs[i].shell); } i = i + 1i64; }
+        drop question(ui, self, w);
+        drop preferences(ui, self);
+        drop show_notes(ui);
+        pass NIL;
+    };
+    func:files = NIL(TermApp->:self, List<WaitFile>->:out) never fails { int64:i = 0i64; while (i < self.tabs.count) decreases (self.tabs.count - i) { drop shell_files(@self.tabs[i].shell, out); i = i + 1i64; } pass NIL; };
+    func:tend = bool(TermApp->:self, int64:until) never fails {
+        bool:more = false;
+        int64:left = self.tabs.count;
+        // Each one has its share of the time, so that one that writes and writes doesn't hold up the others
+        while (left > 0i64) decreases left {
+            int64:now = mono_now();
+            if (raw tend_shell(@self.tabs[left - 1i64].shell, now + (raw longer(until - now, 0i64) / left))) { more = true; }
+            left = left - 1i64;
+        }
+        pass more;
+    };
+    func:ends = NIL(TermApp->:self) never fails {
+        int64:now = mono_now();
+        int64:i = 0i64;
+        while (i < self.tabs.count) decreases (self.tabs.count - i) { if (self.tabs[i].shell.started && !self.tabs[i].shell.failed) { drop pty_leave(@self.tabs[i].shell.pty, now); } i = i + 1i64; }
+        i = 0i64;
+        while (i < self.tabs.count) decreases (self.tabs.count - i) { if (self.tabs[i].shell.started && !self.tabs[i].shell.failed) { drop pty_close(@self.tabs[i].shell.pty); } i = i + 1i64; }
+        pass NIL;
+    };
+};
+func:longer = int64(int64:a, int64:b) pure never fails { pass (is (a > b) : a : b); };

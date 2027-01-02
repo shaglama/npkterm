@@ -1,0 +1,30 @@
+mod:terminal;
+
+// A terminal without a window and without a program: bytes go in, and cells, events and answers come out.
+use "../contracts/term_types.npk".*;
+use "../parser/paste.npk".*;
+use "../parser/vt_parser.npk".*;
+use "./answers.npk".*;
+use "./graphics.npk".{do_graphics};
+use "./print.npk".*;
+use "./reflow.npk".{set_size};
+use "./sequences.npk".*;
+use "./strings.npk".*;
+use "./term_state.npk".*;
+
+// REP is for what stands right in front of it, and so `last` is forgotten by everything else
+impl:Terminal:VtSink = {
+    func:ascii = NIL(Terminal->:self, fixed uint8[]:run) never fails { drop write_ascii(self, run); pass NIL; };
+    func:scalar = NIL(Terminal->:self, uint32:c) never fails { drop write_scalar(self, c); pass NIL; };
+    func:control = NIL(Terminal->:self, uint8:c) never fails { drop do_control(self, c); self.last = 0u32; pass NIL; };
+    func:escape = NIL(Terminal->:self, VtSequence->:q) never fails { drop do_escape(self, q); self.last = 0u32; pass NIL; };
+    func:csi = NIL(Terminal->:self, VtSequence->:q) never fails { drop do_csi(self, q); self.last = 0u32; pass NIL; };
+    func:osc = NIL(Terminal->:self, fixed uint8[]:text, bool:bell) never fails { drop do_osc(self, text, bell); self.last = 0u32; pass NIL; };
+    func:dcs = NIL(Terminal->:self, VtSequence->:q, fixed uint8[]:text) never fails { drop do_dcs(self, q, text); pass NIL; };
+    func:apc = NIL(Terminal->:self, fixed uint8[]:text) never fails { drop do_graphics(self, text); pass NIL; };
+};
+// What the program has written
+pub func:feed_terminal = NIL(Terminal->:t, fixed uint8[]:bytes) never fails {
+    drop vt_feed(@t.parser, t, bytes);
+    pass NIL;
+};

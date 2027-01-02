@@ -1,0 +1,216 @@
+mod:view;
+
+// What somebody sees, who may have gone back: rows of the screen, rows above it that are still cells, and lines that are out of sight for long, broken into rows as wide as the terminal is now. An Anchor says where a row begins.
+use "../contracts/term_types.npk".*;
+use "./cold_lines.npk".*;
+use "./page.npk".*;
+use "./reflow.npk".{end_of_part, worth};
+use "./term_state.npk".*;
+use "./words.npk".*;
+
+// --- Lines that are out of sight for long
+// The cells of such a line, as many of them as count
+func:cells_of_line = fixed TermCell[](Terminal->:t, int64:line) never fails {
+    if (line == t.cold.first + t.cold.lines) { pass t.cold.line[0i64...t.cold.line.count]; }
+    if (t.seen_line != line) {
+        drop list_clear(@t.seen_cells);
+        discard(raw read_line(@t.cold, line, @t.words, @t.seen_cells));
+        t.seen_line = line;
+    }
+    fixed TermCell[]:all = t.seen_cells[0i64...t.seen_cells.count];
+    pass all[0i64...raw worth(all, (raw line_facts(@t.cold, line)).flags, t.cols)];
+};
+// Whether the line goes on in the rows that are still cells
+pub func:is_open = bool(Terminal->:t, int64:line) never fails { pass t.cold.unfinished && (line == t.cold.first + t.cold.lines); };
+pub func:line_after = int64(Terminal->:t) never fails { pass t.cold.first + (raw lines_there(@t.cold)); };
+// Where the row of the line `line` ends that begins at `cell`, and whether the line does, too
+#[derive(Copy)]
+pub struct:PartEnd = { int64:at; bool:last; };
+pub func:part_end = PartEnd(Terminal->:t, int64:line, int64:cell) never fails {
+    LineFacts:f = raw line_facts(@t.cold, line);
+    if (!f.odd) { pass PartEnd{ at: is (cell + t.cols < f.cells) : cell + t.cols : f.cells, last: cell + t.cols >= f.cells }; }
+    fixed TermCell[]:c = raw cells_of_line(t, line);
+    int64:to = raw end_of_part(c, is (cell < c.len) : cell : c.len, t.cols);
+    pass PartEnd{ at: to, last: to >= c.len };
+};
+// The beginning of the row that the cell `cell` of the line is in, or with `before` of the one before that
+pub func:part_start = int64(Terminal->:t, int64:line, int64:cell) never fails {
+    LineFacts:f = raw line_facts(@t.cold, line);
+    if (!f.odd) { int64:c = is ((cell >= f.cells) && (f.cells > 0i64)) : f.cells - 1i64 : cell; pass is (f.cells == 0i64) : 0i64 : c - (c % t.cols); }
+    fixed TermCell[]:c = raw cells_of_line(t, line);
+    int64:from = 0i64;
+    while (from < c.len) decreases (c.len - from) { int64:to = raw end_of_part(c, from, t.cols); if ((to >= c.len) || (to > cell)) { break; } from = to; }
+    pass from;
+};
+
+// --- Rows, one after the other
+pub func:screen_top = Anchor(Terminal->:t) never fails { Page->:p = raw page_of(t); pass Anchor{ cold: false, line: p.passed + (p.count - p.high), cell: 0i64 }; };
+pub func:is_nowhere = bool(Anchor:a) pure never fails { pass a.line < 0i64; };
+// The row behind this one, or NOWHERE
+pub func:row_after = Anchor(Terminal->:t, Anchor:a) never fails {
+    Page->:p = raw page_of(t);
+    if (!a.cold) { pass is (a.line + 1i64 < p.passed + p.count) : Anchor{ cold: false, line: a.line + 1i64, cell: 0i64 } : NOWHERE; }
+    PartEnd:e = raw part_end(t, a.line, a.cell);
+    if (!e.last) { pass Anchor{ cold: true, line: a.line, cell: e.at }; }
+    if (a.line + 1i64 < (raw line_after(t))) { pass Anchor{ cold: true, line: a.line + 1i64, cell: 0i64 }; }
+    pass Anchor{ cold: false, line: p.passed, cell: 0i64 };
+};
+pub func:row_before = Anchor(Terminal->:t, Anchor:a) never fails {
+    Page->:p = raw page_of(t);
+    if (!a.cold && (a.line > p.passed)) { pass Anchor{ cold: false, line: a.line - 1i64, cell: 0i64 }; }
+    if (t.alternate) { pass NOWHERE; }
+    if (a.cold && (a.cell > 0i64)) { pass Anchor{ cold: true, line: a.line, cell: raw part_start(t, a.line, a.cell - 1i64) }; }
+    int64:line = is (a.cold) : a.line - 1i64 : (raw line_after(t)) - 1i64;
+    if (line < t.cold.first) { pass NOWHERE; }
+    pass Anchor{ cold: true, line: line, cell: raw part_start(t, line, (raw line_facts(@t.cold, line)).cells) };
+};
+// The row that a place in the text is in
+pub func:row_with = Anchor(Terminal->:t, Anchor:a) never fails { if (!a.cold) { pass Anchor{ cold: false, line: a.line, cell: 0i64 }; } pass Anchor{ cold: true, line: a.line, cell: raw part_start(t, a.line, a.cell) }; };
+pub func:oldest_row = Anchor(Terminal->:t) never fails {
+    Page->:p = raw page_of(t);
+    if (!t.alternate && ((raw lines_there(@t.cold)) > 0i64)) { pass Anchor{ cold: true, line: t.cold.first, cell: 0i64 }; }
+    pass Anchor{ cold: false, line: p.passed, cell: 0i64 };
+};
+// Whether a place is still there
+pub func:is_there = bool(Terminal->:t, Anchor:a) never fails {
+    Page->:p = raw page_of(t);
+    if (a.cold) { pass !t.alternate && (a.line >= t.cold.first) && (a.line < (raw line_after(t))); }
+    pass (a.line >= p.passed) && (a.line < p.passed + p.count);
+};
+
+// --- Going back and forth
+pub func:first_seen = Anchor(Terminal->:t) never fails {
+    if (raw is_nowhere(t.view)) { pass (raw screen_top(t)); }
+    // It may have been forgotten
+    if (!(raw is_there(t, t.view))) { t.view = is (t.view.cold) : raw oldest_row(t) : NOWHERE; if (raw is_nowhere(t.view)) { pass (raw screen_top(t)); } }
+    pass t.view;
+};
+pub func:is_gone_back = bool(Terminal->:t) never fails { pass !(raw is_nowhere(t.view)); };
+pub func:see_screen = NIL(Terminal->:t) never fails { t.view = NOWHERE; pass NIL; };
+pub func:see_row = NIL(Terminal->:t, Anchor:a) never fails { t.view = is (t.alternate || !(raw is_before(a, raw screen_top(t)))) : NOWHERE : a; pass NIL; };
+// By `n` rows: back where it's below 0
+pub func:scroll_view = NIL(Terminal->:t, int64:n) never fails {
+    if (t.alternate) { pass NIL; }
+    Anchor:a = raw first_seen(t);
+    int64:left = is (n < 0i64) : 0i64 - n : n;
+    while (left > 0i64) decreases left {
+        left = left - 1i64;
+        Anchor:b = is (n < 0i64) : raw row_before(t, a) : raw row_after(t, a);
+        if (raw is_nowhere(b)) { break; }
+        a = b;
+        if (n > 0i64) { if (!(raw is_before(a, raw screen_top(t)))) { break; } }
+    }
+    drop see_row(t, a);
+    pass NIL;
+};
+// So that the place can be seen, and where it couldn't before, a third of the rows stand above it
+pub func:see_place = NIL(Terminal->:t, Anchor:a) never fails {
+    if (!(raw is_there(t, a))) { pass NIL; }
+    Anchor:r = raw first_seen(t);
+    Anchor:want = raw row_with(t, a);
+    int64:k = 0i64;
+    if (!(raw is_before(want, r))) { while ((k < t.high) && !(raw is_nowhere(r))) decreases (t.high - k) { if ((r.cold == want.cold) && (r.line == want.line) && (r.cell == want.cell)) { pass NIL; } r = raw row_after(t, r); k = k + 1i64; } }
+    k = t.high / 3i64;
+    while (k > 0i64) decreases k { k = k - 1i64; Anchor:b = raw row_before(t, want); if (raw is_nowhere(b)) { break; } want = b; }
+    drop see_row(t, want);
+    pass NIL;
+};
+// The prompt before or behind the first row that is seen
+pub func:see_prompt = bool(Terminal->:t, bool:back) never fails {
+    if (t.alternate) { pass false; }
+    Anchor:a = raw first_seen(t);
+    Anchor:stop = raw screen_top(t);
+    while (true) unbounded {
+        if (back) {
+            if (a.cold) { a = Anchor{ cold: true, line: a.line - 1i64, cell: 0i64 }; if (a.line < t.cold.first) { pass false; } } else { a = raw row_before(t, a); if (raw is_nowhere(a)) { pass false; } }
+        }
+        else if (a.cold && (a.line + 1i64 < (raw line_after(t)))) { a = Anchor{ cold: true, line: a.line + 1i64, cell: 0i64 }; }
+        else if (a.cold) { a = Anchor{ cold: false, line: t.main.passed, cell: 0i64 }; }
+        else { a = raw row_after(t, a); if (raw is_nowhere(a)) { pass false; } if (!(raw is_before(a, stop))) { drop see_screen(t); pass true; } }
+        if (((raw flags_of(t, a)) & ROW_PROMPT) != 0i64) { drop see_row(t, a); pass true; }
+    }
+    pass false;
+};
+pub func:flags_of = int64(Terminal->:t, Anchor:a) never fails {
+    if (a.cold) { pass (raw line_facts(@t.cold, a.line)).flags; }
+    Page->:p = raw page_of(t);
+    pass p.rows[raw place_in_ring(p, a.line - p.passed)].flags;
+};
+
+// --- What is seen
+#[derive(Copy)]
+pub struct:ShownRow = { Anchor:at; int64:stamp; int64:flags; int64:code; };      // a row with the same place and the same stamp has the same in it; 0 is the stamp of those that never change
+pub func:seen_row_at = ShownRow(Terminal->:t, Anchor:a) never fails {
+    if (!a.cold) { Page->:p = raw page_of(t); TermRow:r = p.rows[raw place_in_ring(p, a.line - p.passed)]; pass ShownRow{ at: a, stamp: r.stamp, flags: r.flags, code: r.code }; }
+    LineFacts:f = raw line_facts(@t.cold, a.line);
+    bool:more = !(raw part_end(t, a.line, a.cell)).last || (raw is_open(t, a.line));
+    bool:ended = (a.cell == 0i64) && ((f.flags & ROW_HAS_CODE) != 0i64);
+    pass ShownRow{ at: a, stamp: 0i64, flags: (is (a.cell == 0i64) : f.flags & ROW_MARKS : 0i64) | (is (more) : ROW_GOES_ON : 0i64), code: is (ended) : raw code_of_line(@t.cold, a.line) : 0i64 };
+};
+pub func:seen_rows = NIL(Terminal->:t, List<ShownRow>->:out) never fails {
+    Anchor:a = raw first_seen(t);
+    int64:k = 0i64;
+    while ((k < t.high) && !(raw is_nowhere(a))) decreases (t.high - k) { drop list_push(out, raw seen_row_at(t, a)); a = raw row_after(t, a); k = k + 1i64; }
+    pass NIL;
+};
+// The cells of a row behind what is in `out`, as many as there are columns
+pub func:put_row = NIL(Terminal->:t, Anchor:a, List<TermCell>->:out) never fails {
+    int64:n = 0i64;
+    if (a.cold) {
+        fixed TermCell[]:c = raw cells_of_line(t, a.line);
+        int64:to = raw end_of_part(c, is (a.cell < c.len) : a.cell : c.len, t.cols);
+        int64:i = a.cell;
+        while (i < to) decreases (to - i) { drop list_push(out, c[i]); i = i +% 1i64; n = n + 1i64; }
+        // What comes next is wide, and had no room
+        bool:more = (to < c.len) || (raw is_open(t, a.line));
+        if (more && (n == t.cols - 1i64)) { TermCell:f = BLANK; f.look = SPACER; f.paper = is (to < c.len) : c[to].paper : t.cold.gap.paper; drop list_push(out, f); n = n + 1i64; }
+    }
+    else {
+        Page->:p = raw page_of(t);
+        fixed TermCell[]:c = raw cells_in(p, raw place_in_ring(p, a.line - p.passed));
+        while (n < c.len) decreases (c.len - n) { drop list_push(out, c[n]); n = n +% 1i64; }
+    }
+    while (n < t.cols) decreases (t.cols - n) { drop list_push(out, BLANK); n = n +% 1i64; }
+    pass NIL;
+};
+
+// --- For a scroll bar. Something wide at the end of a row isn't thought of here, and so these are a few rows wrong where there's much of it
+func:rows_of_facts = int64(Terminal->:t, int64:line) never fails { int64:n = (raw line_facts(@t.cold, line)).cells; pass is (n <= t.cols) : 1i64 : (n + t.cols - 1i64) / t.cols; };
+func:cold_rows = int64(Terminal->:t) never fails {
+    int64:to = raw line_after(t);
+    // The last one can still become longer
+    int64:sure = t.cold.first + t.cold.lines;
+    if ((t.counted_first != t.cold.first) || (t.counted_cols != t.cols) || (t.counted_to > sure)) { t.counted_first = t.cold.first; t.counted_cols = t.cols; t.counted_to = t.cold.first; t.counted_rows = 0i64; }
+    while (t.counted_to < sure) decreases (sure - t.counted_to) { t.counted_rows = t.counted_rows + (raw rows_of_facts(t, t.counted_to)); t.counted_to = t.counted_to + 1i64; }
+    pass is (to > sure) : t.counted_rows + (raw rows_of_facts(t, sure)) : t.counted_rows;
+};
+pub func:all_rows = int64(Terminal->:t) never fails { if (t.alternate) { pass t.high; } pass (raw cold_rows(t)) + t.main.count; };
+// How many rows are above the first one that is seen
+pub func:rows_above_view = int64(Terminal->:t) never fails {
+    if (t.alternate) { pass 0i64; }
+    Anchor:a = raw first_seen(t);
+    if (!a.cold) { pass (raw cold_rows(t)) + (a.line - t.main.passed); }
+    int64:n = a.cell / t.cols;
+    int64:line = t.cold.first;
+    while (line < a.line) decreases (a.line - line) { n = n + (raw rows_of_facts(t, line)); line = line +% 1i64; }
+    pass n;
+};
+// So that there are `n` rows above
+pub func:see_from = NIL(Terminal->:t, int64:n) never fails {
+    if (t.alternate) { pass NIL; }
+    int64:cold = raw cold_rows(t);
+    if (n >= cold) { drop see_row(t, Anchor{ cold: false, line: t.main.passed + (n - cold), cell: 0i64 }); pass NIL; }
+    int64:left = is (n < 0i64) : 0i64 : n;
+    int64:line = t.cold.first;
+    int64:to = raw line_after(t);
+    while (line < to) decreases (to - line) {
+        int64:here = raw rows_of_facts(t, line);
+        if (left < here) { break; }
+        left = left - here;
+        line = line +% 1i64;
+    }
+    Anchor:a = Anchor{ cold: true, line: line, cell: 0i64 };
+    while (left > 0i64) decreases left { left = left - 1i64; PartEnd:e = raw part_end(t, line, a.cell); if (e.last) { break; } a.cell = e.at; }
+    drop see_row(t, a);
+    pass NIL;
+};

@@ -1,0 +1,181 @@
+mod:term_pictures;
+
+// The pictures that a program has sent, and where they are shown. A terminal keeps no more bytes of them than somebody has allowed, and the oldest ones go first.
+
+pub fixed int64:MOST_SIDE = 8192i64;            // pixels of a picture each way
+pub fixed int64:MOST_PLACED = 1024i64;          // places of pictures on a screen
+fixed int64:MOST_PICTURES = 4096i64;
+pub fixed int64:CELL = 65536i64;                // sizes are in parts of a cell, so that a picture grows with the text
+
+// `id` is the program's, or 0; `number` is the other way to name one, and the newest one counts. `serial` is never the same again
+#[derive(Copy)]
+pub struct:TermPicture = { int64:id; int64:number; int64:serial; int64:slot; int64:width; int64:height; int64:bytes; };
+// `line`: the row of its upper edge, by the number that it has in the page: `passed` and then from the oldest row on. `x`: the column. The first `gone_above` and the last `gone_below` of its rows aren't there any more, for they've left what scrolls
+#[derive(Copy)]
+pub struct:TermPlaced = {
+    int64:serial; int64:id;
+    int64:line; int64:x; int64:cols; int64:rows; int64:gone_above; int64:gone_below;
+    int64:shift_x; int64:shift_y; int64:width; int64:height;        // where it begins in the first cell, and how large it is, in parts of a cell
+    int64:from_x; int64:from_y; int64:part_width; int64:part_height;        // the part of the picture, in its own pixels
+    int64:layer;                                // below 0 it's behind the text
+};
+// A picture that comes in several pieces. `keys`: what the first one has said
+pub struct:Coming = { bool:going; bool:failed; PictureKeys:keys; List<uint8>:bytes; int64:most; };
+#[derive(Copy)]
+pub struct:PictureKeys = { int64[128]:v; bool:good; };              // by the letter of each key; a letter as a value is its number
+pub struct:Pictures = {
+    List<List<uint8>>:pixels;                   // BGRA times alpha, without room between the rows. An empty one waits for the next picture
+    List<TermPicture>:all;                      // the newest one is the last
+    List<TermPlaced>:placed; List<TermPlaced>:placed_other;        // on the screen that is used, and on the other one
+    Coming:coming;
+    int64:bytes; int64:most; int64:next_serial; int64:next_id;
+    int64:stamp;                                // another number whenever one comes, goes or moves
+};
+pub func:no_keys = PictureKeys() never fails {
+    PictureKeys:k = PictureKeys{ v: [], good: true };
+    int64:i = 0i64;
+    while (i < 128i64) decreases (128i64 - i) { k.v[i] = 0i64; i = i + 1i64; }
+    pass k;
+};
+pub func:no_pictures = Pictures(int64:most) never fails {
+    pass Pictures{ pixels: raw list_init::<List<uint8>>(0i64), all: raw list_init::<TermPicture>(0i64), placed: raw list_init::<TermPlaced>(0i64), placed_other: raw list_init::<TermPlaced>(0i64),
+                   coming: Coming{ going: false, failed: false, keys: raw no_keys(), bytes: raw list_init::<uint8>(0i64), most: 0i64 }, bytes: 0i64, most: most, next_serial: 1i64, next_id: 2147483648i64, stamp: 0i64 };
+};
+func:changed = NIL(Pictures->:p) never fails { p.stamp = p.stamp + 1i64; pass NIL; };
+pub func:stop_coming = NIL(Pictures->:p) never fails { p.coming.going = false; p.coming.failed = false; p.coming.bytes = raw list_init::<uint8>(0i64); pass NIL; };
+
+// --- Which one
+pub func:picture_with = int64(Pictures->:p, int64:serial) never fails { int64:i = p.all.count - 1i64; while (i >= 0i64) decreases i { if (p.all[i].serial == serial) { pass i; } i = i - 1i64; } pass -1i64; };
+pub func:picture_by_id = int64(Pictures->:p, int64:id) never fails { int64:i = p.all.count - 1i64; while (i >= 0i64) decreases i { if (p.all[i].id == id) { pass i; } i = i - 1i64; } pass -1i64; };
+pub func:picture_by_number = int64(Pictures->:p, int64:number) never fails { int64:i = p.all.count - 1i64; while (i >= 0i64) decreases i { if (p.all[i].number == number) { pass i; } i = i - 1i64; } pass -1i64; };
+func:is_in = bool(List<TermPlaced>->:l, int64:serial) never fails { int64:i = 0i64; while (i < l.count) decreases (l.count - i) { if ((<-l)[i].serial == serial) { pass true; } i = i + 1i64; } pass false; };
+pub func:is_shown = bool(Pictures->:p, int64:serial) never fails { pass (raw is_in(@p.placed, serial)) || (raw is_in(@p.placed_other, serial)); };
+
+// --- Away with them
+func:without = NIL(List<TermPlaced>->:l, int64:serial) never fails {
+    int64:to = 0i64;
+    int64:i = 0i64;
+    while (i < l.count) decreases (l.count - i) { TermPlaced:q = (<-l)[i]; if (q.serial != serial) { (<-l)[to] = q; to = to + 1i64; } i = i + 1i64; }
+    drop list_truncate(l, to);
+    pass NIL;
+};
+pub func:drop_at = NIL(Pictures->:p, int64:at) never fails {
+    TermPicture:g = p.all[at];
+    p.pixels[g.slot] = raw list_init::<uint8>(0i64);
+    p.bytes = p.bytes - g.bytes;
+    drop without(@p.placed, g.serial);
+    drop without(@p.placed_other, g.serial);
+    drop take_out(@p.all, at);
+    drop changed(p);
+    pass NIL;
+};
+func:take_out = NIL(List<TermPicture>->:l, int64:at) never fails { int64:i = at; while (i + 1i64 < l.count) decreases (l.count - i) { TermPicture:g = (<-l)[i + 1i64]; (<-l)[i] = g; i = i + 1i64; } drop list_truncate(l, l.count - 1i64); pass NIL; };
+// Those that nobody sees and that nobody can name either
+pub func:drop_lost = NIL(Pictures->:p) never fails {
+    int64:i = p.all.count - 1i64;
+    while (i >= 0i64) decreases i { if ((p.all[i].id == 0i64) && (p.all[i].number == 0i64)) { if (!(raw is_shown(p, p.all[i].serial))) { drop drop_at(p, i); } } i = i - 1i64; }
+    pass NIL;
+};
+// Room for so many bytes: first those go that aren't shown, and then the oldest ones. False when there will never be enough
+pub func:make_room = bool(Pictures->:p, int64:bytes) never fails {
+    if (bytes > p.most) { pass false; }
+    while ((p.bytes + bytes > p.most) || (p.all.count >= MOST_PICTURES)) decreases p.all.count {
+        int64:victim = 0i64;
+        int64:i = 0i64;
+        while (i < p.all.count) decreases (p.all.count - i) { if (!(raw is_shown(p, p.all[i].serial))) { victim = i; break; } i = i + 1i64; }
+        if (p.all.count == 0i64) { break; }
+        drop drop_at(p, victim);
+    }
+    pass true;
+};
+// Its rows are as in `pixels`
+pub func:add_picture = int64(Pictures->:p, int64:id, int64:number, int64:width, int64:height, move List<uint8>:own) never fails {
+    int64:bytes = own.count;
+    int64:slot = 0i64;
+    while (slot < p.pixels.count) decreases (p.pixels.count - slot) { if (p.pixels[slot].count == 0i64) { break; } slot = slot + 1i64; }
+    if (slot < p.pixels.count) { p.pixels[slot] = move(own); } else { drop list_push(@p.pixels, move(own)); }
+    int64:serial = p.next_serial;
+    p.next_serial = serial + 1i64;
+    p.bytes = p.bytes + bytes;
+    drop list_push(@p.all, TermPicture{ id: id, number: number, serial: serial, slot: slot, width: width, height: height, bytes: bytes });
+    drop changed(p);
+    pass serial;
+};
+pub func:pixels_of = fixed uint8[](Pictures->:p, int64:at) never fails { int64:k = p.all[at].slot; pass p.pixels[k][0i64...p.pixels[k].count]; };
+// An id that no picture has
+pub func:spare_id = int64(Pictures->:p) never fails {
+    while (true) unbounded { int64:id = p.next_id; p.next_id = is (id >= 4294967295i64) : 2147483648i64 : id + 1i64; if ((raw picture_by_id(p, id)) < 0i64) { pass id; } }
+    pass 0i64;
+};
+// A place for one. The same picture with the same id of its place has only one of these
+pub func:add_placed = NIL(Pictures->:p, TermPlaced:q) never fails {
+    int64:i = 0i64;
+    while ((i < p.placed.count) && (q.id != 0i64)) decreases (p.placed.count - i) { if ((p.placed[i].serial == q.serial) && (p.placed[i].id == q.id)) { drop remove_placed(p, i); break; } i = i + 1i64; }
+    if (p.placed.count >= MOST_PLACED) { drop remove_placed(p, 0i64); }
+    drop list_push(@p.placed, q);
+    drop changed(p);
+    pass NIL;
+};
+pub func:remove_placed = NIL(Pictures->:p, int64:at) never fails { int64:i = at; while (i + 1i64 < p.placed.count) decreases (p.placed.count - i) { TermPlaced:q = p.placed[i + 1i64]; p.placed[i] = q; i = i + 1i64; } drop list_truncate(@p.placed, p.placed.count - 1i64); drop changed(p); pass NIL; };
+
+// --- With the text
+pub func:swap_pictures = NIL(Pictures->:p) never fails {
+    if ((p.placed.count == 0i64) && (p.placed_other.count == 0i64)) { pass NIL; }
+    List<TermPlaced>:l = raw list_init::<TermPlaced>(p.placed.count);
+    int64:i = 0i64;
+    while (i < p.placed.count) decreases (p.placed.count - i) { drop list_push(@l, p.placed[i]); i = i + 1i64; }
+    drop list_clear(@p.placed);
+    i = 0i64;
+    while (i < p.placed_other.count) decreases (p.placed_other.count - i) { drop list_push(@p.placed, p.placed_other[i]); i = i + 1i64; }
+    p.placed_other = move(l);
+    drop changed(p);
+    pass NIL;
+};
+// All of them, as if there had never been one
+pub func:forget_pictures = NIL(Pictures->:p) never fails {
+    if (p.coming.going) { drop stop_coming(p); }
+    if ((p.all.count == 0i64) && (p.placed.count == 0i64)) { pass NIL; }
+    while (p.all.count > 0i64) decreases p.all.count { drop drop_at(p, p.all.count - 1i64); }
+    drop changed(p);
+    pass NIL;
+};
+pub func:clear_placed = NIL(Pictures->:p, bool:other) never fails {
+    if ((is (other) : p.placed_other.count : p.placed.count) == 0i64) { pass NIL; }
+    if (other) { drop list_clear(@p.placed_other); } else { drop list_clear(@p.placed); }
+    drop drop_lost(p);
+    drop changed(p);
+    pass NIL;
+};
+// Everything that has a row between these two, and both of them count
+pub func:clear_rows_of = NIL(Pictures->:p, int64:top, int64:bottom) never fails {
+    int64:i = p.placed.count - 1i64;
+    while (i >= 0i64) decreases i { TermPlaced:q = p.placed[i]; if (((q.line + q.rows) - q.gone_below > top) && (q.line + q.gone_above <= bottom)) { drop remove_placed(p, i); } i = i - 1i64; }
+    drop drop_lost(p);
+    pass NIL;
+};
+// The rows from `top` to `bottom` have gone up by `n`, or down. What is within them goes along, and what would leave them isn't there any more. `open`: there is nothing below them but the end of the screen, behind which a picture may go on
+pub func:move_placed = NIL(Pictures->:p, int64:top, int64:bottom, int64:n, bool:up, bool:open) never fails {
+    if ((p.placed.count == 0i64) || (n < 1i64)) { pass NIL; }
+    int64:i = p.placed.count - 1i64;
+    while (i >= 0i64) decreases i {
+        TermPlaced:q = p.placed[i];
+        int64:first = q.line + q.gone_above;
+        int64:last = (q.line + q.rows - q.gone_below) - 1i64;
+        if ((first >= top) && (first <= bottom) && ((last <= bottom) || open)) {
+            q.line = is (up) : q.line - n : q.line + n;
+            if (up && (q.line + q.gone_above < top)) { q.gone_above = top - q.line; }
+            if (!up && ((q.line + q.rows) - q.gone_below > bottom + 1i64)) { q.gone_below = (q.line + q.rows) - (bottom + 1i64); }
+            p.placed[i] = q;
+            if (q.gone_above + q.gone_below >= q.rows) { drop remove_placed(p, i); }
+        }
+        i = i - 1i64;
+    }
+    drop changed(p);
+    pass NIL;
+};
+// What is below `row` stays where it is on the screen, while everything above it has gone up by one
+pub func:hold_placed = NIL(Pictures->:p, int64:row) never fails {
+    int64:i = 0i64;
+    while (i < p.placed.count) decreases (p.placed.count - i) { if ((p.placed[i].line + p.placed[i].rows) - p.placed[i].gone_below > row) { p.placed[i].line = p.placed[i].line + 1i64; } i = i + 1i64; }
+    pass NIL;
+};

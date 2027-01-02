@@ -1,0 +1,162 @@
+mod:answers;
+
+// What a program is told when it asks. A shell reads these as if somebody had written them, so that nothing in them ever comes from the program: they're fixed words with numbers that the terminal has made itself.
+use "../contracts/term_types.npk".*;
+use "../parser/vt_parser.npk".*;
+use "./term_state.npk".*;
+use "./words.npk".*;
+
+pub fixed string:VERSION = "0.1.0";
+fixed int64:VERSION_NUMBER = 100i64;            // of XTVERSION's older brother, DA2
+
+// Too many of them, and nobody reads: then there are no more
+pub func:answer = NIL(Terminal->:t, string:text) never fails {
+    fixed uint8[]:b = string_bytes(text);
+    if (t.answers.count + b.len > MOST_ANSWERS) { pass NIL; }
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { drop list_push(@t.answers, b[i]); i = i + 1i64; }
+    pass NIL;
+};
+pub func:cell_size = int64(Terminal->:t, bool:high) never fails { pass is (high) : t.cell_height : t.cell_width; };
+
+// --- DSR, DA and the sizes
+pub func:report_state = NIL(Terminal->:t, int64:what, bool:own) never fails {
+    if (!own && (what == 5i64)) { drop answer(t, "\x1b[0n"); }
+    if (what == 6i64) {
+        int64:y = is (t.at.origin) : t.at.y - t.top : t.at.y;
+        string:mark = is (own) : "?" : "";
+        drop answer(t, `&{"\x1b["}&{mark}&{y + 1i64};&{t.at.x + 1i64}R`);
+    }
+    if (own && (what == 996i64)) { drop report_theme(t); }
+    pass NIL;
+};
+pub func:report_theme = NIL(Terminal->:t) never fails { drop answer(t, is (t.dark) : "\x1b[?997;1n" : "\x1b[?997;2n"); pass NIL; };
+pub func:report_kind = NIL(Terminal->:t, uint8:mark) never fails {
+    if (mark == 0u8) { drop answer(t, "\x1b[?62;22c"); }
+    if (mark == 62u8) { drop answer(t, `&{"\x1b[>1;"}&{VERSION_NUMBER};0c`); }
+    pass NIL;
+};
+pub func:report_version = NIL(Terminal->:t) never fails { drop answer(t, `&{"\x1bP>|npkterm "}&{VERSION}&{"\x1b\\"}`); pass NIL; };
+pub func:report_size = NIL(Terminal->:t, int64:what) never fails {
+    int64:w = raw cell_size(t, false);
+    int64:h = raw cell_size(t, true);
+    if ((what == 14i64) && (w > 0i64)) { drop answer(t, `&{"\x1b[4;"}&{h * t.high};&{w * t.cols}t`); }
+    if ((what == 16i64) && (w > 0i64)) { drop answer(t, `&{"\x1b[6;"}&{h};&{w}t`); }
+    if (what == 18i64) { drop answer(t, `&{"\x1b[8;"}&{t.high};&{t.cols}t`); }
+    pass NIL;
+};
+// Mode 2048: the program hears of every change of the size, and of the first one at once
+pub func:report_resize = NIL(Terminal->:t) never fails { drop answer(t, `&{"\x1b[48;"}&{t.high};&{t.cols};&{t.cell_height * t.high};&{t.cell_width * t.cols}t`); pass NIL; };
+
+// --- Modes. 0: nobody knows it, 1: set, 2: not set, 3: always set, 4: never
+func:one_or_two = int64(bool:b) pure never fails { pass is (b) : 1i64 : 2i64; };
+pub func:flag_of_mode = int64(int64:n) pure never fails {
+    if (n == 1i64) { pass MODE_CURSOR_KEYS; }
+    if (n == 5i64) { pass MODE_REVERSE; }
+    if (n == 7i64) { pass MODE_WRAP; }
+    if (n == 12i64) { pass MODE_BLINK; }
+    if (n == 25i64) { pass MODE_CURSOR; }
+    if (n == 66i64) { pass MODE_KEYPAD; }
+    if (n == 1004i64) { pass MODE_FOCUS; }
+    if (n == 1006i64) { pass MODE_MOUSE_SGR; }
+    if (n == 1007i64) { pass MODE_WHEEL_KEYS; }
+    if (n == 1016i64) { pass MODE_MOUSE_PIXELS; }
+    if (n == 2004i64) { pass MODE_PASTE; }
+    if (n == 2026i64) { pass MODE_SYNC; }
+    if (n == 2031i64) { pass MODE_THEME; }
+    if (n == 2048i64) { pass MODE_RESIZE; }
+    pass 0i64;
+};
+pub func:mouse_of_mode = MouseMode(int64:n) pure never fails {
+    if (n == 1000i64) { pass MouseMode.Press; }
+    if (n == 1002i64) { pass MouseMode.Drag; }
+    if (n == 1003i64) { pass MouseMode.Any; }
+    pass MouseMode.Off;
+};
+func:state_of_mode = int64(Terminal->:t, int64:n, bool:own) never fails {
+    if (!own) {
+        if (n == 4i64) { pass raw one_or_two(raw has_mode(t, MODE_INSERT)); }
+        if (n == 20i64) { pass raw one_or_two(raw has_mode(t, MODE_NEWLINE)); }
+        pass 0i64;
+    }
+    int64:flag = raw flag_of_mode(n);
+    if (flag != 0i64) { pass raw one_or_two(raw has_mode(t, flag)); }
+    MouseMode:m = raw mouse_of_mode(n);
+    if (m != MouseMode.Off) { pass raw one_or_two(t.mouse == m); }
+    if (n == 6i64) { pass raw one_or_two(t.at.origin); }
+    if ((n == 47i64) || (n == 1047i64) || (n == 1049i64)) { pass raw one_or_two(t.alternate); }
+    if (n == 2027i64) { pass 3i64; }
+    pass 0i64;
+};
+pub func:report_mode = NIL(Terminal->:t, int64:n, bool:own) never fails {
+    string:mark = is (own) : "?" : "";
+    drop answer(t, `&{"\x1b["}&{mark}&{n};&{raw state_of_mode(t, n, own)}$y`);
+    pass NIL;
+};
+
+// --- Settings: DCS $ q, and only three of them
+func:color_words = string(uint32:c, int64:what) never fails {
+    // what: 38, 48 or 58
+    if (c == USUAL) { pass ""; }
+    if ((c & PALETTE) != 0u32) { int64:n = (c & 255u32) => int64; pass `;&{what}:5:&{n}`; }
+    pass `;&{what}:2::&{((c >> 16u32) & 255u32) => int64}:&{((c >> 8u32) & 255u32) => int64}:&{(c & 255u32) => int64}`;
+};
+func:look_words = string(Terminal->:t) never fails {
+    uint16:k = t.at.pen.look;
+    string:s = "0";
+    if ((k & BOLD) != 0u16) { s = `&{s};1`; }
+    if ((k & FAINT) != 0u16) { s = `&{s};2`; }
+    if ((k & ITALIC) != 0u16) { s = `&{s};3`; }
+    int64:under = ((k & UNDERLINES) >> 8u16) => int64;
+    if (under == 1i64) { s = `&{s};4`; } else if (under > 1i64) { s = `&{s};4:&{under}`; }
+    if ((k & BLINK) != 0u16) { s = `&{s};5`; }
+    if ((k & INVERSE) != 0u16) { s = `&{s};7`; }
+    if ((k & HIDDEN) != 0u16) { s = `&{s};8`; }
+    if ((k & STRUCK) != 0u16) { s = `&{s};9`; }
+    if ((k & OVERLINE) != 0u16) { s = `&{s};53`; }
+    pass `&{s}&{raw color_words(t.at.pen.ink, 38i64)}&{raw color_words(t.at.pen.paper, 48i64)}&{raw color_words(t.at.line, 58i64)}`;
+};
+func:is_word = bool(fixed uint8[]:b, string:w) never fails {
+    fixed uint8[]:o = string_bytes(w);
+    if (b.len != o.len) { pass false; }
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { if (b[i] != o[i]) { pass false; } i = i + 1i64; }
+    pass true;
+};
+pub func:shape_number = int64(Terminal->:t) never fails {
+    int64:n = is (t.shape == CursorShape.Block) : 2i64 : (is (t.shape == CursorShape.Underline) : 4i64 : 6i64);
+    pass is (raw has_mode(t, MODE_BLINK)) : n - 1i64 : n;
+};
+pub func:report_setting = NIL(Terminal->:t, fixed uint8[]:what) never fails {
+    if (raw is_word(what, "m")) { drop answer(t, `&{"\x1bP1$r"}&{raw look_words(t)}m&{"\x1b\\"}`); }
+    else if (raw is_word(what, "r")) { drop answer(t, `&{"\x1bP1$r"}&{t.top + 1i64};&{t.bottom + 1i64}r&{"\x1b\\"}`); }
+    else if (raw is_word(what, " q")) { drop answer(t, `&{"\x1bP1$r"}&{raw shape_number(t)} q&{"\x1b\\"}`); }
+    else { drop answer(t, "\x1bP0$r\x1b\\"); }
+    pass NIL;
+};
+// --- What terminfo says: DCS + q, names in hexadecimal. The name in the answer is the terminal's own
+pub func:report_capability = NIL(Terminal->:t, fixed uint8[]:what) never fails {
+    if ((raw is_word(what, "544E")) || (raw is_word(what, "544e"))) { drop answer(t, "\x1bP1+r544E=787465726D2D323536636F6C6F72\x1b\\"); }
+    else if ((raw is_word(what, "436F")) || (raw is_word(what, "436f"))) { drop answer(t, "\x1bP1+r436F=323536\x1b\\"); }
+    else if ((raw is_word(what, "636F6C6F7273")) || (raw is_word(what, "636f6c6f7273"))) { drop answer(t, "\x1bP1+r636F6C6F7273=323536\x1b\\"); }
+    else if (raw is_word(what, "524742")) { drop answer(t, "\x1bP1+r524742=382F382F38\x1b\\"); }
+    else { drop answer(t, "\x1bP0+r\x1b\\"); }
+    pass NIL;
+};
+// --- Colours. `n` of the palette, or 256 to 258 for what OSC 10 to 12 name
+func:text_of = string(fixed uint8[]:b) never fails { pass string_concat(string_from_bytes(b.ptr, b.len), ""); };
+func:four_digits = string(uint32:byte) never fails {
+    fixed uint8[]:D = string_bytes("0123456789abcdef");
+    int64:a = (byte >> 4u32) => int64;
+    int64:b = (byte & 15u32) => int64;
+    string:high = raw text_of(D[a...a + 1i64]);
+    string:low = raw text_of(D[b...b + 1i64]);
+    pass `&{high}&{low}&{high}&{low}`;
+};
+pub func:report_color = NIL(Terminal->:t, int64:n, bool:bell) never fails {
+    uint32:c = t.colors[raw between(n, 0i64, 258i64)];
+    string:which = is (n < 256i64) : `4;&{n}` : `&{n - 246i64}`;
+    string:last = is (bell) : "\x07" : "\x1b\\";
+    drop answer(t, `&{"\x1b]"}&{which};rgb:&{raw four_digits((c >> 16u32) & 255u32)}/&{raw four_digits((c >> 8u32) & 255u32)}/&{raw four_digits(c & 255u32)}&{last}`);
+    pass NIL;
+};

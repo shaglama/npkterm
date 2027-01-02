@@ -1,0 +1,107 @@
+mod:speed_player;
+
+// How long a terminal takes for a file of many lines, and how much of the memory it keeps: tests/trm13_speed.py makes the file. Six numbers say how large the terminal is and how much it keeps, and how often the file is read.
+use "../src/contracts/term_types.npk".*;
+use "../src/parser/vt_parser.npk".*;
+use "../src/term/terminal.npk".*;
+use "../src/term/term_state.npk".*;
+use "../src/term/cold_lines.npk".{cold_memory, pack_page};
+use "../src/term/links.npk".{Pointed, link_at};
+use "../src/term/page.npk".*;
+use "../src/term/search.npk".*;
+use "../src/term/view.npk".*;
+use "../../npkgui/src/system/os_files.npk".{WholeFile};
+use "./batch.npk".*;
+
+// Nobody is there who does what the sequences say
+struct:Nobody = { int64:letters; int64:sequences; };
+impl:Nobody:VtSink = {
+    func:ascii = NIL(Nobody->:self, fixed uint8[]:run) never fails { self.letters = self.letters + run.len; pass NIL; };
+    func:scalar = NIL(Nobody->:self, uint32:_~c) never fails { self.letters = self.letters + 1i64; pass NIL; };
+    func:control = NIL(Nobody->:self, uint8:_~c) never fails { self.sequences = self.sequences + 1i64; pass NIL; };
+    func:escape = NIL(Nobody->:self, VtSequence->:_~q) never fails { self.sequences = self.sequences + 1i64; pass NIL; };
+    func:csi = NIL(Nobody->:self, VtSequence->:_~q) never fails { self.sequences = self.sequences + 1i64; pass NIL; };
+    func:osc = NIL(Nobody->:self, fixed uint8[]:_~text, bool:_~bell) never fails { self.sequences = self.sequences + 1i64; pass NIL; };
+    func:dcs = NIL(Nobody->:self, VtSequence->:_~q, fixed uint8[]:_~text) never fails { self.sequences = self.sequences + 1i64; pass NIL; };
+    func:apc = NIL(Nobody->:self, fixed uint8[]:_~text) never fails { self.sequences = self.sequences + 1i64; pass NIL; };
+};
+// The processor's time of this thread: others use the machine, too
+func:used_ns = int64() never fails {
+    int64[2]:t = [];
+    discard(raw answered(sys(228i64, 3i64, (@t[0i64]) =>! int64->)));
+    pass (t[0i64] * 1000000000i64) + t[1i64];
+};
+func:answered = int64(Result<int64>:r) never fails { if (r.is_error) { pass -1i64; } pass r.value; };
+func:put_n = NIL(List<uint8>->:o, int64:v) never fails { int64:i = 0i64; while (i < 8i64) decreases (8i64 - i) { drop list_push(o, ((v >> (8i64 * i)) & 255i64) =>! uint8); i = i + 1i64; } pass NIL; };
+
+func:main = int32(cstring[]:argv) {
+    WholeFile:f = raw load_cases(argv);
+    if (!f.good) { exit 2i32; }
+    fixed uint8[]:b = f.bytes[0i64...f.bytes.len];
+    Answers:out = raw no_answers();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        at = c.to;
+        fixed uint8[]:text = b[c.from...c.to];
+        List<uint8>:o = raw list_init::<uint8>(128i64);
+        // Reading alone
+        Nobody:n = Nobody{ letters: 0i64, sequences: 0i64 };
+        VtParser:p = raw vt_parser();
+        int64:begun = raw used_ns();
+        int64:i = 0i64;
+        while (i < c.n[5i64]) decreases (c.n[5i64] - i) { drop vt_feed(@p, @n, text); i = i + 1i64; }
+        drop put_n(@o, (raw used_ns()) - begun);
+        drop put_n(@o, n.letters + n.sequences);
+        // And with everything that it does, in pieces as they come from a program
+        Terminal:t = raw new_terminal(c.n[0i64], c.n[1i64], TermLimits{ hot_rows: c.n[2i64], cold_lines: c.n[3i64], cold_bytes: c.n[4i64], picture_bytes: 1048576i64 });
+        begun = raw used_ns();
+        i = 0i64;
+        while (i < c.n[5i64]) decreases (c.n[5i64] - i) {
+            int64:k = 0i64;
+            while (k < text.len) decreases (text.len - k) { int64:stop = is (k + 65536i64 < text.len) : k + 65536i64 : text.len; drop feed_terminal(@t, text[k...stop]); k = stop; }
+            i = i + 1i64;
+        }
+        drop put_n(@o, (raw used_ns()) - begun);
+        // What is done when nothing else is to do
+        begun = raw used_ns();
+        while (raw pack_page(@t.cold)) unbounded { }
+        int64:packing = (raw used_ns()) - begun;
+        int64:hot = (16i64 * t.main.cells.count) + (32i64 * t.main.rows.count);
+        drop put_n(@o, (raw cold_memory(@t.cold)) + hot);
+        drop put_n(@o, raw all_rows(@t));
+        // Everything that stands somewhere, and the line that is furthest away
+        begun = raw used_ns();
+        Search:s = raw no_search();
+        drop begin_search(@t, @s, string_bytes("sentinel"));
+        while (raw search_on(@t, @s, 256i64)) unbounded { }
+        drop put_n(@o, (raw used_ns()) - begun);
+        drop put_n(@o, raw matches(@t, @s));
+        int64:worst = 0i64;
+        i = 0i64;
+        while (i < 200i64) decreases (200i64 - i) {
+            // Far from each other, so that none is read already
+            begun = raw used_ns();
+            drop scroll_view(@t, (is ((i & 1i64) == 0i64) : -1i64 : 1i64) * (1000i64 + (173i64 * i)));
+            List<ShownRow>:rows = raw list_init::<ShownRow>(t.high);
+            drop seen_rows(@t, @rows);
+            List<TermCell>:cells = raw list_init::<TermCell>(t.cols);
+            int64:y = 0i64;
+            while (y < rows.count) decreases (rows.count - y) { drop list_clear(@cells); drop put_row(@t, rows[y].at, @cells); y = y + 1i64; }
+            int64:took = (raw used_ns()) - begun;
+            if (took > worst) { worst = took; }
+            i = i + 1i64;
+        }
+        drop put_n(@o, worst);
+        drop put_n(@o, packing);
+        drop answer(@out, 0i64, 0i64, 0i64, 0i64, o[0i64...o.count]);
+    }
+    drop say_out(@out);
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds, IntOverflow, CastRange, DivByZero, DivOverflow, ShiftRange, LimitViolated, DecreasesViolated, HeapOom, HeapBadRequest, StackExhausted, MachineFault, Unreachable, WildLeak) { exit 90i32; },
+        (*) { exit 99i32; }
+    }
+};

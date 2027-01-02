@@ -1,0 +1,58 @@
+mod:paste;
+
+// Text from somewhere else: what somebody pastes or drops into a terminal, and the titles and clipboards that a program sets. None of it may be a control, for a shell would take an ESC or a newline as something that somebody has pressed.
+use "../../../npkgui/src/text/utf8.npk".{Char, char_at};
+
+pub enum:CleanFor = {
+    Shell;                                      // it's written to a program as if it had been typed: a newline is a CR
+    Clipboard;                                  // newlines stay, and are LF
+    OneLine;                                    // titles and names: there are none, and a tab is a space
+};
+// Without the controls, DEL, the characters from U+0080 to U+009F, and bytes that aren't UTF-8. What is left is put behind what is in `out`, at most `most` bytes of it, and no half of a character
+pub func:clean_text = NIL(List<uint8>->:out, fixed uint8[]:b, CleanFor:what, int64:most) never fails {
+    int64:left = most;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        Char:c = raw char_at(b, i);
+        int64:from = i;
+        i = i + (is (c.size < 1i64) : 1i64 : c.size);
+        if (c.size == 1i64) {
+            uint8:k = b[from];
+            if (k >= 128u8) { continue; }
+            if ((k == 10u8) || (k == 13u8)) {
+                // CR LF is one newline
+                if ((k == 10u8) && (from > 0i64)) { if (b[from - 1i64] == 13u8) { continue; } }
+                if (what == CleanFor.OneLine) { continue; }
+                k = is (what == CleanFor.Shell) : 13u8 : 10u8;
+            }
+            else if (k == 9u8) { k = is (what == CleanFor.OneLine) : 32u8 : 9u8; }
+            else if ((k < 32u8) || (k == 127u8)) { continue; }
+            if (left < 1i64) { pass NIL; }
+            drop list_push(out, k);
+            left = left - 1i64;
+            continue;
+        }
+        if (c.c < 160u32) { continue; }
+        // What isn't UTF-8 looks like U+FFFD, which as a character is EF BF BD
+        if (c.c == 65533u32) { if ((c.size != 3i64) || (b[from] != 239u8) || (b[from + 1i64] != 191u8)) { continue; } }
+        if (left < c.size) { pass NIL; }
+        int64:k = 0i64;
+        while (k < c.size) decreases (c.size - k) { drop list_push(out, b[from + k]); k = k + 1i64; }
+        left = left - c.size;
+    }
+    pass NIL;
+};
+// Whether a shell would run something at once, if nobody has told it that this is pasted
+pub func:has_more_lines = bool(fixed uint8[]:b) never fails { int64:i = 0i64; while (i < b.len) decreases (b.len - i) { if ((b[i] == 10u8) || (b[i] == 13u8)) { pass true; } i = i + 1i64; } pass false; };
+// What a program gets for something pasted. The marks are only around it where the program has asked for them, and can't be in it, for there is no ESC in it
+pub func:put_paste = NIL(List<uint8>->:out, fixed uint8[]:b, bool:marked) never fails {
+    fixed uint8[]:begin = string_bytes("\x1b[200~");
+    fixed uint8[]:stop = string_bytes("\x1b[201~");
+    int64:i = 0i64;
+    if (marked) { while (i < begin.len) decreases (begin.len - i) { drop list_push(out, begin[i]); i = i + 1i64; } }
+    drop clean_text(out, b, CleanFor.Shell, MOST_PASTE);
+    i = 0i64;
+    if (marked) { while (i < stop.len) decreases (stop.len - i) { drop list_push(out, stop[i]); i = i + 1i64; } }
+    pass NIL;
+};
+pub fixed int64:MOST_PASTE = 16777216i64;

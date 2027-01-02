@@ -1,0 +1,313 @@
+mod:box_glyphs;
+
+// Characters that aren't letters but pieces of lines, bars and arrows, which have to meet from one cell to the next: box drawing, blocks, braille, sextants and the separators of Powerline. They are made from the size of the cell, in whole pixels, and no
+// font is asked. Where a line goes over the edge of a cell, the next one goes on at the same pixels.
+use "../../../npkrender-scene/src/scene/outline_words.npk".{put_move, put_line, put_cubic, put_close};
+use "./box_table.npk".{BOX_ARMS};
+
+// A part of a cell, in pixels from its upper left corner, and how much of 256 of the colour it has
+#[derive(Copy)]
+pub struct:CellRect = { int64:x0; int64:y0; int64:x1; int64:y1; int64:part; };
+pub struct:CellShape = { List<CellRect>:rects; List<int32>:outline; };          // the outline is in 64ths of a pixel
+pub func:cell_shape = CellShape() never fails { pass CellShape{ rects: raw list_init::<CellRect>(8i64), outline: raw list_init::<int32>(64i64) }; };
+pub func:is_drawn_here = bool(uint32:c) pure never fails {
+    if (c < 9472u32) { pass false; }
+    pass (c <= 9631u32) || ((c >= 10240u32) && (c <= 10495u32)) || ((c >= 57520u32) && (c <= 57535u32)) || (c == 57554u32) || (c == 57556u32) || ((c >= 129792u32) && (c <= 129851u32));
+};
+func:lower = int64(int64:a, int64:b) pure never fails { pass (is (a < b) : a : b); };
+func:higher = int64(int64:a, int64:b) pure never fails { pass (is (a > b) : a : b); };
+// A n-th part of a length, so that what ends at it and what begins at it meet
+func:part_of = int64(int64:size, int64:k, int64:n) pure never fails { pass ((2i64 * size * k) + n) / (2i64 * n); };
+func:put = NIL(CellShape->:o, int64:x0, int64:y0, int64:x1, int64:y1, int64:part) never fails { if ((x1 > x0) && (y1 > y0)) { drop list_push(@o.rects, CellRect{ x0: x0, y0: y0, x1: x1, y1: y1, part: part }); } pass NIL; };
+
+// --- Lines
+// Where the lines of a direction are: those that go across, or those that go up and down. Of two lines one is before `a` and one behind `b`, with as much between them as a light one is thick
+#[derive(Copy)]
+struct:Middle = { int64:a; int64:b; int64:thick; int64:size; };
+func:middle = Middle(int64:size, int64:thick) pure never fails { int64:a = (size - thick) / 2i64; pass Middle{ a: a, b: a + thick, thick: thick, size: size }; };
+func:first_of = int64(Middle:m, int64:weight) pure never fails { pass is (weight == 3i64) : m.a - m.thick : (is (weight == 2i64) : m.a - ((m.thick + 1i64) / 2i64) : m.a); };
+func:last_of = int64(Middle:m, int64:weight) pure never fails { pass is (weight == 3i64) : m.b + m.thick : (is (weight == 2i64) : m.a - ((m.thick + 1i64) / 2i64) + (2i64 * m.thick) : m.b); };
+// How far an arm goes that comes from the small side of the cell. `this` is its weight, `other` that of the arm in front of it, `near` and `far` those that cross there on both sides: `near` the one on the left or above
+func:reach_of = int64(Middle:m, int64:this, int64:other, int64:one, int64:two) pure never fails {
+    int64:most = raw higher(one, two);
+    if (most == 0i64) { pass is ((this == other) || (other == 0i64)) : m.b : (m.a + m.b) / 2i64; }
+    // Two lines that go by are not crossed by one that ends there
+    if ((most == 3i64) && (one == two) && (other == 0i64) && (this != 3i64)) { pass m.a; }
+    pass raw last_of(m, most);
+};
+// The same from the other side
+func:reach_back = int64(Middle:m, int64:this, int64:other, int64:one, int64:two) pure never fails {
+    int64:most = raw higher(one, two);
+    if (most == 0i64) { pass is ((this == other) || (other == 0i64)) : m.a : (m.a + m.b) / 2i64; }
+    if ((most == 3i64) && (one == two) && (other == 0i64) && (this != 3i64)) { pass m.b; }
+    pass raw first_of(m, most);
+};
+// A rectangle that goes across, or the same one turned
+func:put_along = NIL(CellShape->:o, bool:turned, int64:from, int64:top, int64:to, int64:bottom) never fails { if (turned) { drop put(o, top, from, bottom, to, 256i64); } else { drop put(o, from, top, to, bottom, 256i64); } pass NIL; };
+// The two arms of a direction: `back` comes from the left or from above, `on` from the other side. `along` is where the lines that cross them are, `over` where they are themselves
+func:put_arms = NIL(CellShape->:o, bool:turned, Middle:along, Middle:over, int64:back, int64:forth, int64:one, int64:two) never fails {
+    int64:side = 0i64;
+    while (side < 2i64) decreases (2i64 - side) {
+        int64:weight = is (side == 0i64) : back : forth;
+        int64:other = is (side == 0i64) : forth : back;
+        int64:from = is (side == 0i64) : 0i64 : raw reach_back(along, weight, other, one, two);
+        int64:to = is (side == 0i64) : raw reach_of(along, weight, other, one, two) : along.size;
+        if ((weight == 1i64) || (weight == 2i64)) { drop put_along(o, turned, from, raw first_of(over, weight), to, raw last_of(over, weight)); }
+        if (weight == 3i64) {
+            // Each of the two ends at the inside of a corner where two lines go off on its own side
+            int64:k = 0i64;
+            while (k < 2i64) decreases (2i64 - k) {
+                int64:corner = is (k == 0i64) : one : two;
+                int64:f = is ((side == 1i64) && (corner == 3i64)) : along.b : from;
+                int64:t = is ((side == 0i64) && (corner == 3i64)) : along.a : to;
+                int64:y = is (k == 0i64) : over.a - over.thick : over.b;
+                drop put_along(o, turned, f, y, t, y + over.thick);
+                k = k + 1i64;
+            }
+        }
+        side = side + 1i64;
+    }
+    pass NIL;
+};
+func:put_dashes = NIL(CellShape->:o, bool:turned, Middle:along, Middle:over, int64:weight, int64:n) never fails {
+    int64:gap = raw higher(raw lower(along.thick, along.size / (3i64 * n)), 1i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:from = (raw part_of(along.size, i, n)) + (gap / 2i64);
+        int64:to = (raw part_of(along.size, i + 1i64, n)) - (gap - (gap / 2i64));
+        drop put_along(o, turned, from, raw first_of(over, weight), raw higher(to, from + 1i64), raw last_of(over, weight));
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// A quarter of a circle with what is left of both lines. `right` and `down`: where its arms go
+func:put_arc = NIL(CellShape->:o, Middle:x, Middle:y, bool:right, bool:down) never fails {
+    int64:r = raw lower(x.size, y.size) / 2i64;
+    // The outer edge of the curve is so far from the middle of its circle, and the inner one a line less. A pixel at least is straight where the next cell begins
+    int64:outer = raw higher(raw lower(r, raw lower(is (right) : x.size - x.a : x.b, is (down) : y.size - y.a : y.b) - 1i64), x.thick);
+    int64:inner = outer - x.thick;
+    int64:sx = is (right) : 1i64 : -1i64;
+    int64:sy = is (down) : 1i64 : -1i64;
+    // The corner of both lines on the outside, and from there the middle
+    int64:ox = is (right) : x.a : x.b;
+    int64:oy = is (down) : y.a : y.b;
+    int64:cx = ox + (sx * outer);
+    int64:cy = oy + (sy * outer);
+    if (down) { drop put(o, x.a, cy, x.b, y.size, 256i64); } else { drop put(o, x.a, 0i64, x.b, cy, 256i64); }
+    if (right) { drop put(o, cx, y.a, x.size, y.b, 256i64); } else { drop put(o, 0i64, y.a, cx, y.b, 256i64); }
+    // 0.5523 of a radius brings a curve of Bézier on a circle
+    int64:fo = (outer * 64i64 * 4477i64) / 10000i64;
+    int64:fi = (inner * 64i64 * 4477i64) / 10000i64;
+    int64:ix = ox + (sx * x.thick);
+    int64:iy = oy + (sy * x.thick);
+    drop put_move(@o.outline, ox << 6i64, cy << 6i64);
+    drop put_cubic(@o.outline, ox << 6i64, (oy << 6i64) + (sy * fo), (ox << 6i64) + (sx * fo), oy << 6i64, cx << 6i64, oy << 6i64);
+    drop put_line(@o.outline, cx << 6i64, iy << 6i64);
+    drop put_cubic(@o.outline, (ix << 6i64) + (sx * fi), iy << 6i64, ix << 6i64, (iy << 6i64) + (sy * fi), ix << 6i64, cy << 6i64);
+    drop put_close(@o.outline);
+    pass NIL;
+};
+func:root_of = int64(int64:v) pure never fails { int64:r = 0i64; int64:b = 1048576i64; while (b > 0i64) decreases b { if ((r + b) * (r + b) <= v) { r = r + b; } b = b / 2i64; } pass r; };
+// From one corner to the one across, and as far over them as it is thick there: the next cell's line begins in it. `falls`: from the upper left
+func:put_diagonal = NIL(CellShape->:o, int64:w, int64:h, int64:thick, bool:falls) never fails {
+    int64:long = raw higher(raw root_of(((w * w) + (h * h)) * 4096i64), 1i64);
+    // Half of its thickness, at a right angle to it
+    int64:nx = (thick * 32i64 * h * 64i64) / long;
+    int64:ny = (thick * 32i64 * w * 64i64) / long;
+    int64:x1 = w << 6i64;
+    int64:y1 = h << 6i64;
+    int64:y0 = is (falls) : 0i64 : y1;
+    int64:e = y1 - y0;
+    int64:s = is (falls) : 1i64 : -1i64;
+    drop put_move(@o.outline, -nx, y0 + (s * ny));
+    drop put_line(@o.outline, nx, y0 - (s * ny));
+    drop put_line(@o.outline, x1 + nx, e - (s * ny));
+    drop put_line(@o.outline, x1 - nx, e + (s * ny));
+    drop put_close(@o.outline);
+    pass NIL;
+};
+func:put_box_drawing = NIL(CellShape->:o, int64:c, int64:w, int64:h, int64:thick) never fails {
+    Middle:x = raw middle(w, thick);
+    Middle:y = raw middle(h, thick);
+    if ((c >= 113i64) && (c <= 115i64)) { if (c != 114i64) { drop put_diagonal(o, w, h, thick, false); } if (c != 113i64) { drop put_diagonal(o, w, h, thick, true); } pass NIL; }
+    if ((c >= 109i64) && (c <= 112i64)) { drop put_arc(o, x, y, (c == 109i64) || (c == 112i64), c <= 110i64); pass NIL; }
+    int64:arms = BOX_ARMS[c];
+    int64:left = arms & 3i64;
+    int64:up = (arms >> 2i64) & 3i64;
+    int64:right = (arms >> 4i64) & 3i64;
+    int64:down = arms >> 6i64;
+    int64:dashes = is ((c >= 4i64) && (c <= 7i64)) : 3i64 : (is ((c >= 8i64) && (c <= 11i64)) : 4i64 : (is ((c >= 76i64) && (c <= 79i64)) : 2i64 : 0i64));
+    if (dashes > 0i64) { if (left > 0i64) { drop put_dashes(o, false, x, y, left, dashes); } else { drop put_dashes(o, true, y, x, up, dashes); } pass NIL; }
+    drop put_arms(o, false, x, y, left, right, up, down);
+    drop put_arms(o, true, y, x, up, down, left, right);
+    pass NIL;
+};
+
+// --- Blocks
+func:put_block = NIL(CellShape->:o, int64:c, int64:w, int64:h) never fails {
+    int64:mid_x = raw part_of(w, 1i64, 2i64);
+    int64:mid_y = raw part_of(h, 1i64, 2i64);
+    if (c == 0i64) { drop put(o, 0i64, 0i64, w, mid_y, 256i64); pass NIL; }
+    if (c <= 8i64) { drop put(o, 0i64, h - (raw part_of(h, c, 8i64)), w, h, 256i64); pass NIL; }
+    if (c <= 15i64) { drop put(o, 0i64, 0i64, raw part_of(w, 16i64 - c, 8i64), h, 256i64); pass NIL; }
+    if (c == 16i64) { drop put(o, mid_x, 0i64, w, h, 256i64); pass NIL; }
+    if (c <= 19i64) { drop put(o, 0i64, 0i64, w, h, (c - 16i64) * 64i64); pass NIL; }
+    if (c == 20i64) { drop put(o, 0i64, 0i64, w, raw part_of(h, 1i64, 8i64), 256i64); pass NIL; }
+    if (c == 21i64) { drop put(o, w - (raw part_of(w, 1i64, 8i64)), 0i64, w, h, 256i64); pass NIL; }
+    // Quarters: the upper left one is 1, then 2 beside it, and 4 and 8 below
+    fixed int64[10]:QUARTERS = [4i64, 8i64, 1i64, 13i64, 9i64, 7i64, 11i64, 2i64, 6i64, 14i64];
+    int64:q = QUARTERS[raw lower(c - 22i64, 9i64)];
+    drop put_grid(o, q, 2i64, w, h);
+    pass NIL;
+};
+// Two columns and so many rows; bit 0 is the upper left one and bit 1 the one beside it
+func:put_grid = NIL(CellShape->:o, int64:bits, int64:rows, int64:w, int64:h) never fails {
+    int64:mid = raw part_of(w, 1i64, 2i64);
+    int64:y = 0i64;
+    while (y < rows) decreases (rows - y) {
+        int64:two = (bits >> (2i64 * y)) & 3i64;
+        if (two != 0i64) { drop put(o, is ((two & 1i64) != 0i64) : 0i64 : mid, raw part_of(h, y, rows), is ((two & 2i64) != 0i64) : w : mid, raw part_of(h, y + 1i64, rows), 256i64); }
+        y = y + 1i64;
+    }
+    pass NIL;
+};
+func:put_braille = NIL(CellShape->:o, int64:bits, int64:w, int64:h) never fails {
+    int64:size = raw higher(raw lower((w * 2i64) / 7i64, h / 7i64), 1i64);
+    // Dots 1 to 8 are bits 0 to 7: 1, 2, 3 down the left side, 4, 5, 6 down the right one, and 7 and 8 below them
+    fixed int64[8]:ROWS = [0i64, 1i64, 2i64, 0i64, 1i64, 2i64, 3i64, 3i64];
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) {
+        if (((bits >> i) & 1i64) != 0i64) {
+            bool:right = ((i >= 3i64) && (i <= 5i64)) || (i == 7i64);
+            int64:x = ((w * (is (right) : 3i64 : 1i64)) / 4i64) - (size / 2i64);
+            int64:y = ((h * ((2i64 * ROWS[i]) + 1i64)) / 8i64) - (size / 2i64);
+            x = raw higher(raw lower(x, w - size), 0i64);
+            y = raw higher(raw lower(y, h - size), 0i64);
+            drop put(o, x, y, x + size, y + size, 256i64);
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// --- Powerline
+func:put_triangle = NIL(CellShape->:o, int64:x0, int64:y0, int64:x1, int64:y1, int64:x2, int64:y2) never fails {
+    drop put_move(@o.outline, x0 << 6i64, y0 << 6i64);
+    drop put_line(@o.outline, x1 << 6i64, y1 << 6i64);
+    drop put_line(@o.outline, x2 << 6i64, y2 << 6i64);
+    drop put_close(@o.outline);
+    pass NIL;
+};
+// An arrow's point without what is behind it: as thick as a line, and inside of the cell
+func:put_point_line = NIL(CellShape->:o, int64:w, int64:h, int64:thick, bool:left) never fails {
+    int64:e = is (left) : w << 6i64 : 0i64;
+    int64:s = is (left) : -64i64 : 64i64;
+    int64:half = h << 5i64;
+    int64:long = raw higher(raw root_of(((w * w * 4i64) + (h * h)) * 1024i64), 1i64);           // from a corner to the point, in 64ths
+    int64:back = (thick * long) / raw higher(h / 2i64, 1i64);                                     // how far the inner edge is behind the outer one, in 64ths
+    back = raw lower(back, w << 5i64);
+    int64:over = (back * h) / raw higher(w * 2i64, 1i64);
+    drop put_move(@o.outline, e, 0i64);
+    drop put_line(@o.outline, e + (s * w), half);
+    drop put_line(@o.outline, e, h << 6i64);
+    drop put_line(@o.outline, e, (h << 6i64) - over);
+    drop put_line(@o.outline, e + (s * w) - ((s * back) / 64i64), half);
+    drop put_line(@o.outline, e, over);
+    drop put_close(@o.outline);
+    pass NIL;
+};
+// Half of an ellipse, as high as the cell. `thick` is 0 for all of it
+func:put_half_round = NIL(CellShape->:o, int64:w, int64:h, int64:thick, bool:left) never fails {
+    int64:e = is (left) : w << 6i64 : 0i64;
+    int64:s = is (left) : -1i64 : 1i64;
+    int64:turn = 0i64;
+    while (turn < 2i64) decreases (2i64 - turn) {
+        int64:less = turn * (thick << 6i64);
+        int64:rx = (w << 6i64) - less;
+        int64:ry = (h << 5i64) - less;
+        int64:kx = (rx * 5523i64) / 10000i64;
+        int64:ky = (ry * 5523i64) / 10000i64;
+        int64:mid = h << 5i64;
+        // The inner one goes round the other way
+        int64:y = is (turn == 0i64) : -1i64 : 1i64;
+        if (turn == 0i64) { drop put_move(@o.outline, e, mid + (y * ry)); } else { drop put_line(@o.outline, e, mid + (y * ry)); }
+        drop put_cubic(@o.outline, e + (s * kx), mid + (y * ry), e + (s * rx), mid + (y * ky), e + (s * rx), mid);
+        drop put_cubic(@o.outline, e + (s * rx), mid - (y * ky), e + (s * kx), mid - (y * ry), e, mid - (y * ry));
+        if (thick == 0i64) { break; }
+        turn = turn + 1i64;
+    }
+    drop put_close(@o.outline);
+    pass NIL;
+};
+func:put_powerline = NIL(CellShape->:o, int64:c, int64:w, int64:h, int64:thick) never fails {
+    if (c == 0i64) { drop put_arrow(o, w, h, false); }
+    else if (c == 1i64) { drop put_point_line(o, w, h, thick, false); }
+    else if (c == 2i64) { drop put_arrow(o, w, h, true); }
+    else if (c == 3i64) { drop put_point_line(o, w, h, thick, true); }
+    else if (c <= 7i64) { drop put_half_round(o, w, h, is ((c & 1i64) == 0i64) : 0i64 : thick, c >= 6i64); }
+    else if (c == 8i64) { drop put_triangle(o, 0i64, 0i64, w, h, 0i64, h); }
+    else if (c == 10i64) { drop put_triangle(o, w, 0i64, w, h, 0i64, h); }
+    else if (c == 12i64) { drop put_triangle(o, 0i64, 0i64, w, 0i64, 0i64, h); }
+    else if (c == 14i64) { drop put_triangle(o, 0i64, 0i64, w, 0i64, w, h); }
+    else { drop put_diagonal(o, w, h, thick, (c == 9i64) || (c == 15i64)); }
+    pass NIL;
+};
+func:put_arrow = NIL(CellShape->:o, int64:w, int64:h, bool:left) never fails {
+    int64:e = is (left) : w << 6i64 : 0i64;
+    drop put_move(@o.outline, e, 0i64);
+    drop put_line(@o.outline, (w << 6i64) - e, h << 5i64);
+    drop put_line(@o.outline, e, h << 6i64);
+    drop put_close(@o.outline);
+    pass NIL;
+};
+// Two pieces with a gap across the middle, whose points look at each other
+func:put_trapezoids = NIL(CellShape->:o, int64:w, int64:h, int64:thick, bool:mirrored) never fails {
+    int64:wide = w << 6i64;
+    int64:from = is (mirrored) : wide : 0i64;
+    int64:to = is (mirrored) : 0i64 : wide;
+    int64:tip = is (mirrored) : wide / 2i64 : wide - (wide / 2i64);
+    int64:mid = h << 5i64;
+    int64:gap = thick << 5i64;
+    int64:k = 0i64;
+    while (k < 2i64) decreases (2i64 - k) {
+        int64:edge = is (k == 0i64) : 0i64 : h << 6i64;
+        int64:inside = is (k == 0i64) : mid - gap : mid + gap;
+        drop put_move(@o.outline, from, edge);
+        drop put_line(@o.outline, to, edge);
+        drop put_line(@o.outline, tip, inside);
+        drop put_line(@o.outline, from, inside);
+        drop put_close(@o.outline);
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+
+// What character `c` is in a cell of `w` by `h` pixels, when a light line is `thick` pixels wide
+pub func:shape_of_cell = NIL(uint32:c, int64:w, int64:h, int64:thick, CellShape->:o) never fails {
+    drop list_clear(@o.rects);
+    drop list_clear(@o.outline);
+    int64:t = raw higher(raw lower(thick, raw lower(w, h) / 5i64), 1i64);
+    if ((w < 1i64) || (h < 1i64) || !(raw is_drawn_here(c))) { pass NIL; }
+    if (c < 9600u32) { drop put_box_drawing(o, (c - 9472u32) => int64, w, h, t); }
+    else if (c <= 9631u32) { drop put_block(o, (c - 9600u32) => int64, w, h); }
+    else if (c <= 10495u32) { drop put_braille(o, (c - 10240u32) => int64, w, h); }
+    else if (c <= 57535u32) { drop put_powerline(o, (c - 57520u32) => int64, w, h, t); }
+    else if (c <= 57556u32) { drop put_trapezoids(o, w, h, t, c == 57556u32); }
+    else {
+        // Six parts, in the order of their bits, without those that are somewhere else: nothing, the left half, the right half and all of it
+        int64:n = ((c - 129792u32) => int64) + 1i64;
+        if (n >= 21i64) { n = n + 1i64; }
+        if (n >= 42i64) { n = n + 1i64; }
+        drop put_grid(o, n, 3i64, w, h);
+    }
+    // In a cell that is too small for two lines nothing goes over its edge
+    int64:i = o.rects.count;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        CellRect:r = o.rects[i];
+        if ((r.x0 >= 0i64) && (r.y0 >= 0i64) && (r.x1 <= w) && (r.y1 <= h)) { continue; }
+        r = CellRect{ x0: raw higher(r.x0, 0i64), y0: raw higher(r.y0, 0i64), x1: raw lower(r.x1, w), y1: raw lower(r.y1, h), part: r.part };
+        if ((r.x0 < r.x1) && (r.y0 < r.y1)) { o.rects[i] = r; } else { o.rects[i] = o.rects[o.rects.count - 1i64]; drop list_truncate(@o.rects, o.rects.count - 1i64); }
+    }
+    pass NIL;
+};

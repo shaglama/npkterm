@@ -1,0 +1,145 @@
+mod:npkterm;
+
+// The terminal as a program of its own. It needs npkterm-ptyexec beside it, and npkvk_drv for drawing by the graphics card.
+use "../../../npkgui/src/api/npkgui_api.npk".*;
+use "../../../npkgui/src/system/os_files.npk".{FileFacts, FileKind, answer_of, close_it, facts_of, open_to_read, own_folder, own_value, path_bytes, same_text};
+use "../app/term_app.npk".*;
+use "../app/term_wishes.npk".*;
+use "../contracts/term_types.npk".*;
+use "../pty/pty_session.npk".{PtySpawnSpec, usual_shell};
+
+fixed string:VERSION = "0.1.0";
+fixed string:HELP = "npkterm [OPTION...] [-e PROGRAM [ARGUMENT...]]\n\n  -e, --                        runs a program instead of your shell. Everything behind it belongs to that program\n  --working-directory=FOLDER    begins there\n  --size=COLUMNSxROWS           how large the window is, 100x30 when nothing is said\n  --title=TEXT                  what the window is called, whatever the program says\n  --full-screen                 begins without a frame on the whole screen\n  --version, --help\n\nWhat it looks like is in Preferences, which the right button and Ctrl+, open. They are kept in ~/.config/npkterm/npkterm.conf.";
+fixed int64:SYS_WRITE = 1i64;
+fixed int64:SYS_ACCESS = 21i64;
+fixed int64:MAY_RUN = 1i64;
+
+func:say = NIL(int64:file, string:s) never fails {
+    string:l = string_concat(s, "\n");
+    fixed uint8[]:b = string_bytes(l);
+    int64:done = 0i64;
+    while (done < b.len) decreases (b.len - done) { int64:n = raw answer_of(sys(SYS_WRITE, file, b[done...b.len].ptr =>! uint8->, b.len - done)); if (n <= 0i64) { break; } done = done + n; }
+    pass NIL;
+};
+struct:Asked = { PtySpawnSpec:what; string:title; int64:cols; int64:high; bool:full; bool:help; bool:version; string:wrong; };
+func:text_from = string(fixed uint8[]:b) never fails { pass string_concat(string_from_bytes(b.ptr, b.len), ""); };
+// What is behind `front`, if that is how it begins
+func:setting = bool(fixed uint8[]:a, string:front, string->:into) never fails {
+    fixed uint8[]:f = string_bytes(front);
+    if (a.len < f.len) { pass false; }
+    if (!(raw same_text(a[0i64...f.len], f))) { pass false; }
+    <-into = raw text_from(a[f.len...a.len]);
+    pass true;
+};
+func:read_size = bool(Asked->:q, fixed uint8[]:b) never fails {
+    int64[2]:v = [];
+    int64:k = 0i64;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if ((b[i] >= 48u8) && (b[i] <= 57u8) && (v[k] < 10000i64)) { v[k] = (v[k] * 10i64) + ((b[i] => int64) - 48i64); }
+        else if (((b[i] == 120u8) || (b[i] == 88u8)) && (k == 0i64)) { k = 1i64; }
+        else { pass false; }
+        i = i + 1i64;
+    }
+    if ((k == 0i64) || (v[0i64] < 2i64) || (v[1i64] < 1i64) || (v[0i64] > 1000i64) || (v[1i64] > 1000i64)) { pass false; }
+    q.cols = v[0i64];
+    q.high = v[1i64];
+    pass true;
+};
+func:read_args = Asked(cstring[]:args) never fails {
+    Asked:q = Asked{ what: raw usual_shell(100i64, 30i64), title: "", cols: 100i64, high: 30i64, full: false, help: false, version: false, wrong: "" };
+    string:size = "";
+    int64:i = 1i64;
+    while (i < args.len) decreases (args.len - i) {
+        string:own = string_concat(string_from_bytes(args[i].ptr, args[i].len), "");
+        fixed uint8[]:a = string_bytes(own);
+        i = i + 1i64;
+        if ((raw same_text(a, string_bytes("-e"))) || (raw same_text(a, string_bytes("--")))) {
+            while (i < args.len) decreases (args.len - i) { drop list_push(@q.what.args, string_concat(string_from_bytes(args[i].ptr, args[i].len), "")); i = i + 1i64; }
+            if (q.what.args.count == 0i64) { q.wrong = "there's no program behind -e"; }
+            break;
+        }
+        if ((raw setting(a, "--working-directory=", @q.what.folder)) || (raw setting(a, "--title=", @q.title))) { continue; }
+        if (raw setting(a, "--size=", @size)) { if (!(raw read_size(@q, string_bytes(size)))) { q.wrong = `&{size} isn't a size like 100x30`; } continue; }
+        if (raw same_text(a, string_bytes("--full-screen"))) { q.full = true; continue; }
+        if (raw same_text(a, string_bytes("--help"))) { q.help = true; continue; }
+        if (raw same_text(a, string_bytes("--version"))) { q.version = true; continue; }
+        q.wrong = `&{own} isn't an option`;
+    }
+    pass move(q);
+};
+func:can_run = bool(string:path) never fails {
+    buffer:b = raw path_bytes(string_bytes(path));
+    if ((raw answer_of(sys(SYS_ACCESS, b.ptr, MAY_RUN))) != 0i64) { pass false; }
+    int64:f = raw open_to_read(string_bytes(path));
+    if (f < 0i64) { pass true; }        // somebody may run it and not read it
+    FileFacts:facts = raw facts_of(f);
+    drop close_it(f);
+    pass facts.kind == FileKind.Plain;
+};
+// Where a program is that is only called by its name, as a shell looks for it: "" when there is none
+func:find_program = string(string:name) never fails {
+    fixed uint8[]:n = string_bytes(name);
+    int64:i = 0i64;
+    // A path that begins in the folder where it will run can only be looked for there
+    if (n.len > 0i64) { if ((n[0i64] == 47u8) && !(raw can_run(name))) { pass ""; } }
+    while (i < n.len) decreases (n.len - i) { if (n[i] == 47u8) { pass string_concat(name, ""); } i = i + 1i64; }
+    string:slashed = `/&{name}`;
+    string:own = raw own_value("PATH");
+    string:path = is (string_bytes(own).len > 0i64) : string_concat(own, "") : string_concat("/usr/local/bin:/usr/bin:/bin", "");
+    fixed uint8[]:b = string_bytes(path);
+    int64:from = 0i64;
+    while (from < b.len) decreases (b.len - from) {
+        int64:to = from;
+        while (to < b.len) decreases (b.len - to) { if (b[to] == 58u8) { break; } to = to +% 1i64; }
+        if (to > from) { string:one = string_concat(raw text_from(b[from...to]), slashed); if (raw can_run(one)) { pass string_concat(one, ""); } }
+        from = to + 1i64;
+    }
+    pass "";
+};
+async func:main = int32(cstring[]:argv) {
+    Asked:q = raw read_args(argv);
+    if (q.help) { drop say(1i64, HELP); exit 0i32; }
+    if (q.version) { string:v = `npkterm &{VERSION}`; drop say(1i64, v); exit 0i32; }
+    if (string_bytes(q.wrong).len > 0i64) { string:l = `npkterm: &{q.wrong}. npkterm --help says what there is.`; drop say(2i64, l); exit 64i32; }
+    if (q.what.args.count > 0i64) {
+        string:found = raw find_program(q.what.args[0i64]);
+        if (string_bytes(found).len == 0i64) { string:l = `npkterm: there's no program &{q.what.args[0i64]}`; drop say(2i64, l); exit 127i32; }
+        q.what.program = string_concat(found, "");
+    }
+    TermWishes:w = raw load_wishes();
+    AppDesc:d = raw app_desc("npkterm", "org.npkgui.npkterm");
+    // About as large as so many cells are: what the font makes of it is only known when there is a window
+    d.width = ((q.cols * w.look.size * 617i64) / 1000i64) + (2i64 * w.look.margin);
+    d.height = (q.high * (((w.look.size * w.look.leading * 132i64) / 100000i64) + 1i64)) + (2i64 * w.look.margin) + 36i64;
+    d.least_w = 160i64;
+    d.least_h = 80i64;
+    d.full = q.full;
+    string:own = raw own_folder();
+    d.words = `&{own}/npkterm-words`;
+    string:title = string_concat(q.title, "");
+    bool:full = q.full;
+    q.what.cols = q.cols;
+    q.what.high = q.high;
+    PtySpawnSpec:what = move(q.what);
+    TermApp:a = raw term_app(move(what), title, move(w));
+    if (full) { a.tabs[0i64].shell.fits = false; }
+    Result<AppEnd>:e = await run_app(@a, @d);
+    if (e.is_error) { exit 1i32; }
+    if (string_bytes(e.value.trouble).len > 0i64) { drop tell_trouble("npkterm", e.value.trouble); exit 2i32; }
+    exit 0i32;
+};
+// What nobody has expected ends the program. On the console the terminal has to be given back
+func:failsafe = int32(Error:e) {
+    drop restore_terminal();
+    pick (e) {
+        (EShdKernelSpan, CastRange) { exit 89i32; },
+        (OutOfBounds, IntOverflow, DivByZero, DivOverflow, ShiftRange, LimitViolated, DecreasesViolated, HeapOom, HeapBadRequest, StackExhausted, MachineFault, Unreachable, WildLeak, DriverLeak) { exit 90i32; },
+        (ShapeStaleHandle, ShapeBadRange, ShapeNoSlot, ShapeBadFont, ShapeTooLarge, BidiParaTooLong, BidiNoSlot, BidiStaleHandle, BidiBadRange) { exit 91i32; },
+        (EGpuUnsupported, EGpuLost, EGpuRefused, EGpuOutOfMemory, EVkUnsupported, EVkDeviceLost, EVkOutOfMemory, EVkFailed, EVkContextLost, EVkBadUse, EVkBadPipeline) { exit 92i32; },
+        (EDriverSpawn, EDriverFault, EDriverDeadline, EDriverProtocol, EDriverError, EBridgePoisoned, ERingFull, EShmCreate, EShmSeal, EShmMap, BadPath, DeadlineExceeded) { exit 93i32; },
+        (EBusAddress, EBusAddressTooLong, EBusBadUse, EBusDisconnected, EBusNoBus, EBusPortalUnavailable, EBusSendQueueFull, EBusTooManyPending, EBusTooManyRules, EProcArgs, EProcSpawn, EProcDeadline, EProcWait) { exit 94i32; },
+        (ETrmNoTrampoline, ETrmTooLong, ETrmTty, ETrmSpawn) { exit 95i32; },
+        (*) { exit 99i32; }
+    }
+};

@@ -7,11 +7,11 @@
 [project]
 name        = "npkterm"
 version     = "0.1.0"
-description = "Zero-libc Linux TIOCGPTPEER PTY, 14-state VT/Kitty firewall, LZ4 scrollback & OSC 133"
+description = "A terminal for the Nitpick toolkit: a program, and a pane for the windows of others"
 authors     = ["Randy"]
 target      = "library"
 
-# `entry` is the Phase-0 seed until the first work package that lands real source replaces it: an entry must exist.
+# An entry has to be a program, and a library has none but its seed. The terminal that one can start is `src/bin/npkterm.npk`.
 [build]
 entry     = "src/seed/npkterm_seed.npk"
 output    = "build/npkterm_seed"
@@ -34,7 +34,7 @@ lld-flags     = ["-static"]
 #   npkcompress
 #   npkimg
 #   npktext-shape
-#   npkbus         (only src/bin/npkterm_app.npk; the widget library raises events and does not import it)
+#   npkbus         (only src/bin/npkterm.npk, by npkgui; the library raises events and does not import it)
 # npktext-bidi is not a dependency of the first release: implicit BiDi reordering of rows is deferred (blueprint section 3.7).
 [dependencies]
 
@@ -43,3 +43,13 @@ lld-flags     = ["-static"]
 name  = "seed"
 stage = "program"
 path  = "src/seed"
+
+# Same solver build and deterministic profile as the Nitpick toolchain.
+[verify]
+z3         = true
+z3-version = "4.16.0"
+z3-sha256  = "9a1657b3169fc8e60f1447ab11c0f26c3bae915b020485f19c8e4138c069bc3c"
+z3-options = ["smt.random_seed=0", "sat.random_seed=0", "rlimit=20000000", "lp.dio=false"]
+
+[verify.nikos]
+domain = "var-pack-dbm-congruence"

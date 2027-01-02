@@ -1,0 +1,340 @@
+mod:row_fragments;
+
+// What a row of the terminal looks like, made once and kept as long as nothing in it is different: what is behind its text, runs of letters of one font and one colour, lines under and through them, and the characters that are drawn here.
+use "../../../npkgui/src/text/paragraph.npk".{TextEngine};
+use "../../../npkgui/src/text/paragraph_paint.npk".{tofu_outline};
+use "../../../npkgui/src/text/utf8.npk".{put_char};
+use "../../../npkgui/src/ui/controls.npk".{drawn_quad, draw_in};
+use "../../../npkgui/src/ui/ui.npk".{Ui, Drawn, DrawnKind};
+use "../../../npkgui/src/ui/ui_paint.npk".{on_screen_pixel};
+use "../../../npkrender-scene/src/contracts/geometry.npk".{BoxQ6};
+use "../../../npkrender-scene/src/scene/outline_words.npk".{points_after};
+use "../../../npkrender-scene/src/scene/scene_builder.npk".{RunGlyph};
+use "../../../npktext-shape/src/session/shape_session.npk".{ShapeSession};
+use "../contracts/term_types.npk".*;
+use "../term/term_state.npk".*;
+use "../term/view.npk".*;
+use "../term/words.npk".*;
+use "./box_glyphs.npk".*;
+use "./cell_font.npk".*;
+
+// Places in it are from the upper left corner of the row, in 64ths of a logical pixel
+pub struct:RowFragment = {
+    Anchor:at; int64:stamp; int64:made_for; int64:used;
+    int64:backs;                                // so many of `drawn` are behind the text
+    List<Drawn>:drawn; List<RunGlyph>:glyphs; List<int32>:outlines;
+};
+#[derive(Copy)]
+struct:LetterRun = { int64:font; int64:size; uint32:color; int64:count; };
+#[derive(Copy)]
+struct:LetterPiece = { int64:run; RunGlyph:glyph; };
+pub struct:RowFragments = {
+    List<RowFragment>:all; int64:turn; int64:last;              // the last one that was found
+    int64:made;                                 // how many were made so far
+    bool:bold_is_bright;
+    List<TermCell>:cells; List<LetterRun>:runs; List<LetterPiece>:pieces; List<RunGlyph>:few; List<uint8>:text;
+    CellShape:shape;
+};
+pub func:no_fragments = RowFragments() never fails {
+    pass RowFragments{ all: raw list_init::<RowFragment>(64i64), turn: 0i64, last: -1i64, made: 0i64, bold_is_bright: false, cells: raw list_init::<TermCell>(256i64), runs: raw list_init::<LetterRun>(16i64), pieces: raw list_init::<LetterPiece>(256i64),
+                       few: raw list_init::<RunGlyph>(8i64), text: raw list_init::<uint8>(32i64), shape: raw cell_shape() };
+};
+
+// --- Colours
+fixed uint32:OPAQUE = 4278190080u32;
+func:half_way = uint32(uint32:a, uint32:b) pure never fails { pass OPAQUE | (((a & 16711422u32) >> 1u32) + ((b & 16711422u32) >> 1u32)); };
+// As a program has said it: one of its own, one of the palette, or the one that the terminal has anyway, whose number is `usual`
+func:color_of = uint32(Terminal->:t, uint32:c, int64:usual) never fails {
+    if ((c & PALETTE) == 0u32) { pass OPAQUE | c; }
+    int64:n = (c & 511u32) => int64;
+    pass OPAQUE | t.colors[is (n >= 256i64) : usual : n];
+};
+#[derive(Copy)]
+pub struct:CellColors = { uint32:ink; uint32:paper; };
+pub func:colors_of = CellColors(Terminal->:t, TermCell:c, bool:bold_is_bright) never fails {
+    bool:turned = (t.modes & MODE_REVERSE) != 0i64;
+    uint32:own = c.ink;
+    if (bold_is_bright && ((c.look & BOLD) != 0u16) && ((own & PALETTE) != 0u32) && ((own & 511u32) < 8u32)) { own = own + 8u32; }
+    uint32:ink = raw color_of(t, own, is (turned) : COLOR_PAPER : COLOR_INK);
+    uint32:paper = raw color_of(t, c.paper, is (turned) : COLOR_INK : COLOR_PAPER);
+    if ((c.look & INVERSE) != 0u16) { uint32:w = ink; ink = paper; paper = w; }
+    if ((c.look & FAINT) != 0u16) { ink = raw half_way(ink, paper); }
+    pass CellColors{ ink: ink, paper: paper };
+};
+// That of everything that nobody has written on
+pub func:paper_of = uint32(Terminal->:t) never fails { pass OPAQUE | t.colors[is ((t.modes & MODE_REVERSE) != 0i64) : COLOR_INK : COLOR_PAPER]; };
+
+// --- Pieces of a fragment
+// From pixels of the screen
+func:place = int64(CellFont->:f, int64:pixels) never fails { pass raw on_screen_pixel(pixels, f.scale_120); };
+func:put_quad = NIL(CellFont->:f, RowFragment->:r, int64:x0, int64:y0, int64:x1, int64:y1, uint32:color) never fails {
+    if ((x1 <= x0) || (y1 <= y0)) { pass NIL; }
+    drop list_push(@r.drawn, raw drawn_quad(BoxQ6{ x0: raw place(f, x0), y0: raw place(f, y0), x1: raw place(f, x1), y1: raw place(f, y1) }, color, 0i64));
+    pass NIL;
+};
+// The same colour goes on from one cell to the next: one rectangle is enough
+func:put_joined = NIL(CellFont->:f, RowFragment->:r, int64:x0, int64:y0, int64:x1, int64:y1, uint32:color) never fails {
+    if ((x1 <= x0) || (y1 <= y0)) { pass NIL; }
+    BoxQ6:b = BoxQ6{ x0: raw place(f, x0), y0: raw place(f, y0), x1: raw place(f, x1), y1: raw place(f, y1) };
+    int64:i = r.drawn.count;
+    int64:turns = 12i64;
+    while ((i > r.backs) && (turns > 0i64)) decreases turns {
+        i = i - 1i64;
+        turns = turns - 1i64;
+        Drawn:d = r.drawn[i];
+        if ((d.kind == DrawnKind.Quad) && (d.box.x1 == b.x0) && (d.box.y0 == b.y0) && (d.box.y1 == b.y1) && (d.color == color)) { r.drawn[i].box.x1 = b.x1; pass NIL; }
+    }
+    drop list_push(@r.drawn, raw drawn_quad(b, color, 0i64));
+    pass NIL;
+};
+// An outline at a place of the row: `num` / `den` makes 1024ths of a logical pixel of its numbers
+func:put_outline = NIL(RowFragment->:r, fixed int32[]:o, int64:x, int64:y, int64:num, int64:den, uint32:color) never fails {
+    if (o.len == 0i64) { pass NIL; }
+    Drawn:d = raw drawn_quad(BoxQ6{ x0: x, y0: y, x1: x, y1: y }, color, 0i64);
+    d.kind = DrawnKind.Outline;
+    d.from = r.outlines.count;
+    int64:i = 0i64;
+    while (i < o.len) decreases (o.len - i) {
+        int64:n = raw points_after(o[i]);
+        drop list_push(@r.outlines, o[i]);
+        i = i + 1i64;
+        while ((n > 0i64) && (i < o.len)) decreases n { drop list_push(@r.outlines, (((o[i] => int64) * num) / den) =>! int32); i = i + 1i64; n = n - 1i64; }
+    }
+    d.to = r.outlines.count;
+    drop list_push(@r.drawn, d);
+    pass NIL;
+};
+func:put_shape = NIL(RowFragments->:k, CellFont->:f, RowFragment->:r, uint32:c, int64:x, uint32:ink, uint32:paper) never fails {
+    drop list_clear(@k.shape.rects);
+    drop list_clear(@k.shape.outline);
+    drop shape_of_cell(c, f.width, f.height, f.thick, @k.shape);
+    int64:i = 0i64;
+    while (i < k.shape.rects.count) decreases (k.shape.rects.count - i) {
+        CellRect:q = k.shape.rects[i];
+        // A part of the colour is a colour that is seen through
+        uint32:color = is (q.part >= 256i64) : ink : (ink & 16777215u32) | ((((ink >> 24u32) * (q.part =>! uint32)) >> 8u32) << 24u32);
+        drop put_joined(f, r, x + q.x0, q.y0, x + q.x1, q.y1, color);
+        i = i + 1i64;
+    }
+    // From 64ths of a pixel of the screen
+    drop put_outline(r, k.shape.outline[0i64...k.shape.outline.count], raw place(f, x), 0i64, 1920i64, f.scale_120, ink);
+    pass NIL;
+};
+func:add_letter = NIL(RowFragments->:k, int64:font, int64:size, uint32:color, RunGlyph:g) never fails {
+    // What comes next looks like what was there last, mostly
+    int64:i = k.runs.count;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        LetterRun:q = k.runs[i];
+        if ((q.font == font) && (q.size == size) && (q.color == color)) { k.runs[i].count = q.count + 1i64; drop list_push(@k.pieces, LetterPiece{ run: i, glyph: g }); pass NIL; }
+    }
+    drop list_push(@k.runs, LetterRun{ font: font, size: size, color: color, count: 1i64 });
+    drop list_push(@k.pieces, LetterPiece{ run: k.runs.count - 1i64, glyph: g });
+    pass NIL;
+};
+// No font has it: a box with its number
+func:put_missing = NIL(CellFont->:f, RowFragment->:r, uint32:c, int64:x, int64:cells, uint32:ink) never fails {
+    List<int32>:o = raw tofu_outline(c);
+    int64:wide = is (c > 65535u32) : 922i64 : 666i64;
+    int64:room = raw place(f, cells * f.width);
+    int64:size = is ((f.size * wide) / 1024i64 > room) : (room * 1024i64) / wide : f.size;
+    drop put_outline(r, o[0i64...o.count], raw place(f, x), raw place(f, f.base), size, 64i64, ink);
+    pass NIL;
+};
+
+// --- A row
+func:face_of = int64(uint16:look) pure never fails { pass (is ((look & BOLD) != 0u16) : FACE_BOLD : 0i64) | (is ((look & ITALIC) != 0u16) : FACE_ITALIC : 0i64); };
+// As LineStyle of the toolkit has them: one line, a wave, points, two lines, strokes
+func:style_of_line = int64(uint16:look) pure never fails { fixed int64[8]:STYLES = [0i64, 0i64, 3i64, 1i64, 2i64, 4i64, 0i64, 0i64]; pass STYLES[((look & UNDERLINES) >> 8u16) => int64]; };
+func:line_color = uint32(Terminal->:t, TermCell:c, uint32:ink) never fails {
+    if (c.extra == 0u16) { pass ink; }
+    uint32:own = (raw extra_of(@t.extras, c.extra)).line;
+    pass is (own == USUAL) : ink : raw color_of(t, own, COLOR_INK);
+};
+func:put_lines = NIL(RowFragments->:k, Terminal->:t, CellFont->:f, RowFragment->:r) never fails {
+    int64:x = 0i64;
+    while (x < k.cells.count) decreases (k.cells.count - x) {
+        TermCell:c = k.cells[x];
+        uint16:lines = c.look & (UNDERLINES | STRUCK | OVERLINE);
+        if (lines == 0u16) { x = x + 1i64; continue; }
+        uint32:ink = (raw colors_of(t, c, k.bold_is_bright)).ink;
+        uint32:under = raw line_color(t, c, ink);
+        int64:to = x + 1i64;
+        while (to < k.cells.count) decreases (k.cells.count - to) {
+            TermCell:n = k.cells[to];
+            if ((n.look & (UNDERLINES | STRUCK | OVERLINE)) != lines) { break; }
+            uint32:same = (raw colors_of(t, n, k.bold_is_bright)).ink;
+            if ((same != ink) || ((raw line_color(t, n, same)) != under)) { break; }
+            to = to + 1i64;
+        }
+        int64:x0 = x * f.width;
+        int64:x1 = to * f.width;
+        if ((lines & UNDERLINES) != 0u16) {
+            int64:style = raw style_of_line(lines);
+            // Two lines need room for both, and a wave goes up and down
+            int64:top = f.under;
+            if (style == 3i64) { top = is (top + (3i64 * f.thick) > f.height) : f.height - (3i64 * f.thick) : top; }
+            Drawn:d = raw drawn_quad(BoxQ6{ x0: raw place(f, x0), y0: raw place(f, top), x1: raw place(f, x1), y1: raw place(f, top + f.thick) }, under, 0i64);
+            d.kind = DrawnKind.Underline;
+            d.from = style;
+            drop list_push(@r.drawn, d);
+        }
+        if ((lines & STRUCK) != 0u16) { drop put_quad(f, r, x0, f.strike, x1, f.strike + f.thick, ink); }
+        if ((lines & OVERLINE) != 0u16) { drop put_quad(f, r, x0, 0i64, x1, f.thick, ink); }
+        x = to;
+    }
+    pass NIL;
+};
+func:put_letters = NIL(RowFragments->:k, RowFragment->:r, int64:base) never fails {
+    int64:n = 0i64;
+    while (n < k.runs.count) decreases (k.runs.count - n) {
+        LetterRun:q = k.runs[n];
+        Drawn:d = raw drawn_quad(BoxQ6{ x0: 0i64, y0: base, x1: 0i64, y1: base }, q.color, 0i64);
+        d.kind = DrawnKind.Glyphs;
+        d.picture = q.font;
+        d.picture_kind = q.size;
+        d.from = r.glyphs.count;
+        int64:left = q.count;
+        int64:i = 0i64;
+        while ((i < k.pieces.count) && (left > 0i64)) decreases (k.pieces.count - i) { LetterPiece:p = k.pieces[i]; if (p.run == n) { drop list_push(@r.glyphs, p.glyph); left = left - 1i64; } i = i +% 1i64; }
+        d.to = r.glyphs.count;
+        drop list_push(@r.drawn, d);
+        n = n + 1i64;
+    }
+    pass NIL;
+};
+// What stands in a cell is put behind the text that will be shaped. Its first character comes back
+func:add_text = uint32(RowFragments->:k, Terminal->:t, uint32:c) never fails {
+    if ((c & CLUSTER) == 0u32) { drop put_char(@k.text, c); pass c; }
+    uint32[]:w = raw cluster(@t.words, (c & ~CLUSTER) => int64);
+    int64:i = 0i64;
+    while (i < w.len) decreases (w.len - i) { drop put_char(@k.text, w[i]); i = i + 1i64; }
+    pass w[0i64];
+};
+// The cell `x` of those that were read: its letter. `drawn_as` takes the place of its ink, and is 0 where there's nothing to say
+func:put_cell = NIL(RowFragments->:k, Terminal->:t, CellFont->:f, TextEngine->:e, ShapeSession->:s, RowFragment->:r, int64:x, uint32:drawn_as) never fails {
+    TermCell:c = k.cells[x];
+    if ((c.text == 32u32) || ((c.look & (SPACER | HIDDEN)) != 0u16)) { pass NIL; }
+    CellColors:q = raw colors_of(t, c, k.bold_is_bright);
+    uint32:ink = is (drawn_as != 0u32) : drawn_as : q.ink;
+    int64:cells = is ((c.look & WIDE) != 0u16) : 2i64 : 1i64;
+    int64:at = x * f.width;
+    bool:more = false;
+    if (drawn_as == 0u32) {
+        if (((c.look & GOES_WITH) != 0u16) && (x > 0i64)) { if ((k.cells[x - 1i64].text != 32u32) || ((k.cells[x - 1i64].look & SPACER) != 0u16)) { pass NIL; } }      // it's drawn with those before it
+        if (x + cells < k.cells.count) { more = (k.cells[x + cells].look & GOES_WITH) != 0u16; }
+    }
+    if (((c.text & CLUSTER) == 0u32) && !more) {
+        if (raw is_drawn_here(c.text)) { drop put_shape(k, f, r, c.text, at, ink, q.paper); pass NIL; }
+        CellGlyph:g = raw glyph_in_cell(f, e, s, raw face_of(c.look), c.text, cells);
+        if (g.font >= 0i64) { drop add_letter(k, g.font, g.size, ink, RunGlyph{ glyph: g.glyph, x: (raw place(f, at)) + g.x, y: 0i64 }); pass NIL; }
+        if (g.font == -1i64) { drop put_missing(f, r, c.text, at, cells, ink); pass NIL; }
+    }
+    drop list_clear(@k.text);
+    uint32:first = raw add_text(k, t, c.text);
+    while (more) decreases (k.cells.count - cells) {
+        discard(raw add_text(k, t, k.cells[x + cells].text));
+        cells = cells + 1i64;
+        more = false;
+        if (x + cells < k.cells.count) { more = (k.cells[x + cells].look & GOES_WITH) != 0u16; }
+    }
+    drop list_clear(@k.few);
+    CellGlyph:g = raw shape_in_cell(f, e, s, raw face_of(c.look), k.text[0i64...k.text.count], cells, @k.few);
+    if (g.font < 0i64) { drop put_missing(f, r, first, at, cells, ink); pass NIL; }
+    int64:i = 0i64;
+    while (i < k.few.count) decreases (k.few.count - i) { RunGlyph:w = k.few[i]; w.x = w.x + raw place(f, at); drop add_letter(k, g.font, g.size, ink, w); i = i + 1i64; }
+    pass NIL;
+};
+func:fill_fragment = NIL(RowFragments->:k, Terminal->:t, CellFont->:f, TextEngine->:e, ShapeSession->:s, RowFragment->:r) never fails {
+    drop list_clear(@r.drawn); drop list_clear(@r.glyphs); drop list_clear(@r.outlines);
+    drop list_clear(@k.cells); drop list_clear(@k.runs); drop list_clear(@k.pieces);
+    k.made = k.made + 1i64;
+    r.backs = 0i64;
+    drop put_row(t, r.at, @k.cells);
+    // Behind the text
+    uint32:usual = raw paper_of(t);
+    int64:x = 0i64;
+    while (x < k.cells.count) decreases (k.cells.count - x) {
+        uint32:paper = (raw colors_of(t, k.cells[x], k.bold_is_bright)).paper;
+        int64:to = x + 1i64;
+        while (to < k.cells.count) decreases (k.cells.count - to) { if ((raw colors_of(t, k.cells[to], k.bold_is_bright)).paper != paper) { break; } to = to + 1i64; }
+        if (paper != usual) { drop put_quad(f, r, x * f.width, 0i64, to * f.width, f.height, paper); }
+        x = to;
+    }
+    r.backs = r.drawn.count;
+    x = 0i64;
+    while (x < k.cells.count) decreases (k.cells.count - x) { if (k.cells[x].text != 32u32) { drop put_cell(k, t, f, e, s, r, x, 0u32); } x = x + 1i64; }
+    drop put_letters(k, r, raw place(f, f.base));
+    drop put_lines(k, t, f, r);
+    pass NIL;
+};
+
+// --- Those that are kept
+// The next frame begins. What the last one hasn't used can go
+pub func:begin_fragments = NIL(RowFragments->:k) never fails { k.turn = k.turn + 1i64; k.last = -1i64; pass NIL; };
+// Rows that are still cells have a stamp that no other one has, wherever they go
+func:is_it = bool(RowFragment->:r, ShownRow->:q, int64:stamp, int64:made_for) never fails { pass (r.stamp == stamp) && (r.at.cold == q.at.cold) && (!q.at.cold || ((r.at.line == q.at.line) && (r.at.cell == q.at.cell))) && (r.made_for == made_for); };
+// The one of a row, which is made when there is none. `made_for`: everything else that it depends on, as a number
+pub func:fragment_of = int64(RowFragments->:k, Terminal->:t, CellFont->:f, TextEngine->:e, ShapeSession->:s, ShownRow:q, int64:made_for) never fails {
+    // A line whose end is still to come can become longer
+    int64:stamp = is (q.at.cold) : (is (raw is_open(t, q.at.line)) : t.cold.line.count : 0i64) : q.stamp;
+    int64:n = k.all.count;
+    int64:spare = -1i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        // They come in the same order as the last time
+        int64:at = k.last + 1i64 + i;
+        if (at >= n) { at = at - n; }
+        if (raw is_it(@k.all[at], @q, stamp, made_for)) { k.all[at].used = k.turn; k.last = at; pass at; }
+        if ((spare < 0i64) && (k.all[at].used < k.turn - 1i64)) { spare = at; }
+        i = i + 1i64;
+    }
+    if (spare < 0i64) {
+        spare = n;
+        drop list_push(@k.all, RowFragment{ at: NOWHERE, stamp: 0i64, made_for: 0i64, used: 0i64, backs: 0i64, drawn: raw list_init::<Drawn>(8i64), glyphs: raw list_init::<RunGlyph>(64i64), outlines: raw list_init::<int32>(0i64) });
+    }
+    k.all[spare].at = q.at;
+    k.all[spare].stamp = stamp;
+    k.all[spare].made_for = made_for;
+    k.all[spare].used = k.turn;
+    drop fill_fragment(k, t, f, e, s, @k.all[spare]);
+    k.last = spare;
+    pass spare;
+};
+// Into the box `n` of a window, with its corner at `x` and `y`: what is behind the text, or the rest
+pub func:put_fragment = NIL(Ui->:ui, int64:n, RowFragment->:r, int64:x, int64:y, bool:behind) never fails {
+    int64:i = is (behind) : 0i64 : r.backs;
+    int64:stop = is (behind) : r.backs : r.drawn.count;
+    while (i < stop) decreases (stop - i) {
+        Drawn:d = r.drawn[i];
+        d.box = BoxQ6{ x0: d.box.x0 + x, y0: d.box.y0 + y, x1: d.box.x1 + x, y1: d.box.y1 + y };
+        if (d.kind == DrawnKind.Glyphs) {
+            int64:from = ui.glyphs.count;
+            int64:g = d.from;
+            while (g < d.to) decreases (d.to - g) { drop list_push(@ui.glyphs, r.glyphs[g]); g = g +% 1i64; }
+            d.from = from;
+            d.to = ui.glyphs.count;
+        }
+        if (d.kind == DrawnKind.Outline) {
+            int64:from = ui.outlines.count;
+            int64:g = d.from;
+            while (g < d.to) decreases (d.to - g) { drop list_push(@ui.outlines, r.outlines[g]); g = g +% 1i64; }
+            d.from = from;
+            d.to = ui.outlines.count;
+        }
+        drop draw_in(ui, n, d);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// One cell of a row by itself, in another ink: what a cursor stands on
+pub func:fill_cell = NIL(RowFragments->:k, Terminal->:t, CellFont->:f, TextEngine->:e, ShapeSession->:s, RowFragment->:r, Anchor:row, int64:x, uint32:ink) never fails {
+    drop list_clear(@r.drawn); drop list_clear(@r.glyphs); drop list_clear(@r.outlines);
+    drop list_clear(@k.cells); drop list_clear(@k.runs); drop list_clear(@k.pieces);
+    r.backs = 0i64;
+    drop put_row(t, row, @k.cells);
+    if ((x < 0i64) || (x >= k.cells.count)) { pass NIL; }
+    drop put_cell(k, t, f, e, s, r, x, ink);
+    drop put_letters(k, r, raw place(f, f.base));
+    pass NIL;
+};

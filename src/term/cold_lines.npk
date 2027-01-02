@@ -1,0 +1,604 @@
+mod:cold_lines;
+
+// Lines that are out of sight for long: no cells any more, but text with its looks beside it, 64 lines in a page, and each page packed with LZ4. A line is kept as it was written, however wide the terminal was, and so a change of its size has nothing to do here.
+//
+// A line in a page: how many cells it has; its flags in two bytes, and the code of a command where there is one; how many bytes of text, in three, and the text in UTF-8, in which a cluster is between 1 and 2; how many runs of one look,
+// and for each how many characters and which look. Something wide is one character of a run that is WIDE. The other numbers have one byte where they're small. The looks stand behind the last line, each of them once.
+use "../../../npkcompress/src/lz4/lz4_codec.npk".{Lz4HashTable, lz4_hash_table, lz4_block_bound, lz4_block_encode, lz4_block_decode};
+use "../../../npkcompress/src/contracts/stream_types.npk".{StepStatus};
+use "../../../npkcompress/src/session/ring_window.npk".{write_literals};
+use "../../../npkgui/src/text/utf8.npk".{Char, char_at, put_char};
+use "../contracts/term_types.npk".*;
+use "./page.npk".{is_paper};
+use "./words.npk".*;
+
+pub fixed int64:PAGE_LINES = 64i64;
+pub fixed int64:PAGE_BYTES = 262144i64;
+fixed int64:LINE_HAS_CLUSTERS = 256i64;         // beside the flags of rows
+fixed int64:LINE_IS_ODD = 128i64;              // how many rows it is can only be said by who reads it: something in it is wide, or it ends with nothing but paper
+pub fixed int64:MOST_WAITING = 16777216i64;     // bytes of pages that wait to be packed
+fixed int64:PACKED = 0i64;
+fixed int64:WAITING = 1i64;
+pub fixed int64:BLOCK_BYTES = 131072i64;       // of packed pages that stand in one piece of memory: no page needs the kernel, neither when it comes nor when it goes
+// A page is in the block `block` from `from` to `to`: packed, unless there are as many bytes as its `size`. `size` counts its looks, too
+pub struct:ColdPage = { int64:block; int64:from; int64:to; int64:size; int64:first; int64:lines; int64:looks; List<uint16>:extras; };
+struct:PackBlock = { List<uint8>:all; int64:used; int64:pages; };
+// The colours of a run, and its look and extra in one number
+#[derive(Copy)]
+pub struct:ColdLook = { uint32:ink; uint32:paper; uint32:look; };
+fixed int64:LOOK_BYTES = 12i64;
+// Bytes of which the first `used` count: to begin again costs nothing, and neither does more room
+struct:ByteRoom = { List<uint8>:all; int64:used; };
+func:byte_room = ByteRoom(int64:n) never fails { pass ByteRoom{ all: raw list_init::<uint8>(n), used: 0i64 }; };
+func:room_for = NIL(ByteRoom->:r, int64:more) never fails {
+    int64:need = r.used + more;
+    if (need <= r.all.count) { pass NIL; }
+    int64:left = (raw higher(need, 2i64 * r.all.count)) - r.all.count;
+    drop list_reserve(@r.all, left);
+    while (left > 0i64) decreases left { left = left - 1i64; drop list_push(@r.all, 0u8); }
+    pass NIL;
+};
+func:higher = int64(int64:a, int64:b) pure never fails { pass is (a > b) : a : b; };
+// A page that lines are written to. `at` has where each of them begins, `hints` where a look may be, by what its colours are, and `runs` is of the line that is written just now
+struct:OpenPage = { ByteRoom:bytes; List<int64>:at; List<ColdLook>:looks; List<int64>:hints; ByteRoom:runs; };
+func:open_page = OpenPage() never fails { pass OpenPage{ bytes: raw byte_room(1024i64), at: raw list_init::<int64>(PAGE_LINES), looks: raw list_init::<ColdLook>(16i64), hints: raw no_hints(), runs: raw byte_room(64i64) }; };
+// A page that somebody reads
+struct:ReadPage = { int64:slot; ByteRoom:bytes; List<int64>:at; List<ColdLook>:looks; int64:used; };
+pub struct:ColdLines = {
+    List<ColdPage>:pages; List<int64>:order; int64:gone; List<int64>:free;          // `order` has the places of the pages, and the first `gone` of them are no more
+    List<int64>:index; int64:index_gone;        // for each line how many cells it has, and from bit 20 on its flags
+    int64:first;                                // the number of the oldest line, of all that there have been
+    int64:lines;                                // that have ended
+    int64:taken;                                // another number whenever one that somebody may have seen is gone, for the next one with its number is another one
+    OpenPage:open;                              // the last page, which isn't packed yet
+    // Pages are packed when there's time, or when too many wait for it: the last `waiting` pages in `order` aren't yet, and have `waiting_bytes`
+    int64:waiting; int64:waiting_bytes;
+    List<PackBlock>:blocks; int64[2]:block; int64:spare; List<int64>:no_block;          // the block that is filled with packed pages, and the one for those that wait; one that is empty, and places without a block. -1 where there's none
+    List<TermCell>:line; int64:flags; int64:code; bool:unfinished;                  // the last line, which goes on in the rows that are still cells
+    TermCell:gap; bool:has_gap;                 // the cell at the end of its last row that had no room for something wide
+    int64:bytes;                                // of packed pages
+    int64:most_lines; int64:most_bytes;
+    Lz4HashTable:table;
+    List<ReadPage>:read; int64:clock;
+};
+pub func:cold_lines = ColdLines(int64:most_lines, int64:most_bytes) never fails {
+    pass ColdLines{
+        pages: raw list_init::<ColdPage>(4i64), order: raw list_init::<int64>(16i64), gone: 0i64, free: raw list_init::<int64>(4i64), index: raw list_init::<int64>(64i64), index_gone: 0i64, first: 0i64, lines: 0i64, taken: 0i64,
+        open: raw open_page(), blocks: raw list_init::<PackBlock>(4i64), waiting: 0i64, waiting_bytes: 0i64, block: [-1i64, -1i64], spare: -1i64, no_block: raw list_init::<int64>(4i64), line: raw list_init::<TermCell>(256i64), flags: 0i64, code: 0i64, unfinished: false, gap: BLANK, has_gap: false, bytes: 0i64,
+        most_lines: most_lines, most_bytes: most_bytes, table: raw lz4_hash_table(), read: raw list_init::<ReadPage>(4i64), clock: 0i64
+    };
+};
+
+func:no_hints = List<int64>() never fails { List<int64>:h = raw list_init::<int64>(64i64); int64:i = 0i64; while (i < 64i64) decreases (64i64 - i) { drop list_push(@h, 0i64); i = i + 1i64; } pass move(h); };
+// A number, with one byte where it's small. There has to be room for it
+func:put_small = NIL(ByteRoom->:r, int64:v) never fails {
+    int64:n = v;
+    while (n >= 128i64) decreases n { r.all[r.used] = ((n & 127i64) | 128i64) =>! uint8; r.used = r.used + 1i64; n = n >> 7i64; }
+    r.all[r.used] = n =>! uint8;
+    r.used = r.used + 1i64;
+    pass NIL;
+};
+#[derive(Copy)]
+struct:Small = { int64:v; int64:at; };
+func:small_at = Small(fixed uint8[]:b, int64:at) never fails {
+    int64:v = 0i64;
+    int64:shift = 0i64;
+    int64:i = at;
+    while ((i < b.len) && (shift < 63i64)) decreases (b.len - i) { int64:c = b[i] => int64; v = v | ((c & 127i64) << shift); shift = shift + 7i64; i = i + 1i64; if (c < 128i64) { break; } }
+    pass Small{ v: v, at: i };
+};
+func:four_at = uint32(fixed uint8[]:b, int64:at) never fails { fixed uint8[]:p = b[at...at + 4i64]; pass (p[0i64] => uint32) | ((p[1i64] => uint32) << 8u32) | ((p[2i64] => uint32) << 16u32) | ((p[3i64] => uint32) << 24u32); };
+// The number of a look in the last page
+func:look_number = int64(OpenPage->:o, TermCell:q) never fails {
+    uint32:look = (q.look => uint32) | ((q.extra => uint32) << 16u32);
+    uint32:mixed = (q.ink ^ (q.paper *% 31u32) ^ (look *% 131u32)) *% 2654435761u32;
+    int64:h = (mixed >> 26u32) => int64;
+    int64:n = o.hints[h];
+    if (n < o.looks.count) { ColdLook:l = o.looks[n]; if ((l.ink == q.ink) && (l.paper == q.paper) && (l.look == look)) { pass n; } }
+    // Another one took its place, or it's new. That one may stand there twice doesn't matter
+    n = o.looks.count;
+    drop list_push(@o.looks, ColdLook{ ink: q.ink, paper: q.paper, look: look });
+    o.hints[h] = n;
+    pass n;
+};
+func:put_run = NIL(OpenPage->:o, int64:look, int64:length) never fails { drop room_for(@o.runs, 20i64); drop put_small(@o.runs, length); drop put_small(@o.runs, look); pass NIL; };
+
+// The cells of one line from `from` on that are ASCII and look like `was`, as bytes. How many there were
+func:put_ascii = int64(uint8[]:to, fixed TermCell[]:from, TermCell:was) never fails {
+    int64:k = 0i64;
+    // Eight cells at once, each of them as two numbers
+    TwoWords:like = raw as_words(was);
+    uint64:first = like.first & ~4294967295u64;
+    while (from.len - k >= 8i64) decreases (from.len - k) {
+        fixed TermCell[]:w = from[k...k + 8i64];
+        uint8[]:b = to[k...k + 8i64];
+        uint64:other = 0u64;
+        int64:i = 0i64;
+        while (i < 8i64) decreases (8i64 - i) {
+            TwoWords:q = (w[i...i + 1i64].ptr =>! TwoWords->)[0i64];
+            other = other | ((q.first ^ first) & ~127u64) | (q.second ^ like.second);
+            b[i] = (q.first & 127u64) =>! uint8;
+            i = i + 1i64;
+        }
+        if (other != 0u64) { break; }
+        k = k + 8i64;
+    }
+    while (k < from.len) decreases (from.len - k) {
+        TermCell:q = from[k];
+        if ((q.text >= 128u32) || (q.ink != was.ink) || (q.paper != was.paper) || (q.look != was.look) || (q.extra != was.extra)) { break; }
+        to[k] = q.text =>! uint8;
+        k = k +% 1i64;
+    }
+    pass k;
+};
+// Another character, or a cluster. Where the next one goes
+func:put_other = int64(OpenPage->:o, int64:at, uint32:text, Clusters->:words) never fails {
+    List<uint8>:b = raw list_init::<uint8>(16i64);
+    if ((text & CLUSTER) != 0u32) {
+        uint32[]:w = raw cluster(words, (text & ~CLUSTER) => int64);
+        drop list_push(@b, 1u8);
+        int64:k = 0i64;
+        while (k < w.len) decreases (w.len - k) { drop put_char(@b, w[k]); k = k + 1i64; }
+        drop list_push(@b, 2u8);
+    }
+    else { drop put_char(@b, text); }
+    int64:i = 0i64;
+    while (i < b.count) decreases (b.count - i) { o.bytes.all[at + i] = b[i]; i = i + 1i64; }
+    pass at + b.count;
+};
+func:put_bytes = NIL(ByteRoom->:r, int64:at, int64:v, int64:n) never fails { int64:i = 0i64; while (i < n) decreases (n - i) { r.all[at + i] = ((v >> (8i64 * i)) & 255i64) =>! uint8; i = i + 1i64; } pass NIL; };
+// One line behind the last page, and its flags
+func:put_line = int64(OpenPage->:o, fixed TermCell[]:cells, int64:flags, int64:code, Clusters->:words) never fails {
+    int64:n = cells.len;
+    drop room_for(@o.bytes, (4i64 * n) + 64i64);
+    drop put_small(@o.bytes, n);
+    int64:head = o.bytes.used;
+    int64:at = head + 2i64;
+    if ((flags & ROW_HAS_CODE) != 0i64) { drop put_bytes(@o.bytes, at, code & 4294967295i64, 4i64); at = at + 4i64; }
+    at = at + 3i64;
+    int64:text = at;
+    o.runs.used = 0i64;
+    int64:look = 0i64;
+    int64:many = 0i64;
+    int64:all = flags & (ROW_MARKS | ROW_GOES_ON);
+    int64:length = 0i64;
+    TermCell:was = BLANK;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        TermCell:q = cells[i];
+        if ((q.look & SPACER) != 0u16) { i = i + 1i64; continue; }
+        if ((length > 0i64) && ((q.ink != was.ink) || (q.paper != was.paper) || (q.look != was.look) || (q.extra != was.extra))) { drop put_run(o, look, length); many = many + 1i64; length = 0i64; }
+        if (length == 0i64) {
+            was = q;
+            if ((q.look & WIDE) != 0u16) { all = all | LINE_IS_ODD; }
+            look = raw look_number(o, q);
+        }
+        if (q.text < 128u32) { int64:k = raw put_ascii(o.bytes.all[at...at + (n - i)], cells[i...n], was); at = at + k; i = i + k; length = length + k; continue; }
+        if ((q.text & CLUSTER) != 0u32) {
+            all = all | LINE_HAS_CLUSTERS;
+            // It can be longer than four bytes for a cell
+            o.bytes.used = at;
+            drop room_for(@o.bytes, (4i64 * (n - i)) + (4i64 * MOST_CLUSTER) + 64i64);
+        }
+        at = raw put_other(o, at, q.text, words);
+        i = i + 1i64;
+        length = length + 1i64;
+    }
+    if (length > 0i64) { drop put_run(o, look, length); many = many + 1i64; if (cells[n - 1i64].text == 32u32) { all = all | LINE_IS_ODD; } }
+    drop put_bytes(@o.bytes, head, all, 2i64);
+    drop put_bytes(@o.bytes, text - 3i64, at - text, 3i64);
+    o.bytes.used = at;
+    drop room_for(@o.bytes, o.runs.used + 16i64);
+    drop put_small(@o.bytes, many);
+    at = o.bytes.used;
+    i = 0i64;
+    while (i < o.runs.used) decreases (o.runs.used - i) { o.bytes.all[at + i] = o.runs.all[i]; i = i +% 1i64; }
+    o.bytes.used = at + o.runs.used;
+    pass all;
+};
+func:note_extra = NIL(List<uint16>->:extras, uint16:e) never fails {
+    int64:i = (<-extras).count;
+    while (i > 0i64) decreases i { i = i - 1i64; if ((<-extras)[i] == e) { pass NIL; } }
+    drop list_push(extras, e);
+    pass NIL;
+};
+// What stands in front of the text of a line
+#[derive(Copy)]
+struct:LineHead = { int64:cells; int64:flags; int64:code; int64:text; int64:stop; };     // the text is from `text` to `end`
+func:head_at = LineHead(fixed uint8[]:b, int64:at) never fails {
+    Small:cells = raw small_at(b, at);
+    int64:i = cells.at;
+    int64:flags = (b[i] => int64) | ((b[i + 1i64] => int64) << 8i64);
+    i = i + 2i64;
+    int64:code = 0i64;
+    if ((flags & ROW_HAS_CODE) != 0i64) { code = ((raw four_at(b, i)) =>! int32) => int64; i = i + 4i64; }
+    int64:size = (b[i] => int64) | ((b[i + 1i64] => int64) << 8i64) | ((b[i + 2i64] => int64) << 16i64);
+    i = i + 3i64;
+    pass LineHead{ cells: cells.v, flags: flags, code: code, text: i, stop: i + size };
+};
+// The cells of the line that begins at `at`. They are put behind what is in `out`
+func:take_line = LineHead(fixed uint8[]:b, int64:at, fixed ColdLook[]:looks, Clusters->:words, List<TermCell>->:out) never fails {
+    LineHead:h = raw head_at(b, at);
+    Small:many = raw small_at(b, h.stop);
+    int64:t = h.text;
+    int64:r = many.at;
+    int64:left = many.v;
+    while (left > 0i64) decreases left {
+        left = left - 1i64;
+        Small:n = raw small_at(b, r);
+        Small:l = raw small_at(b, n.at);
+        ColdLook:look = looks[l.v];
+        TermCell:c = TermCell{ text: 0u32, ink: look.ink, paper: look.paper, look: (look.look & 65535u32) =>! uint16, extra: (look.look >> 16u32) =>! uint16 };
+        r = l.at;
+        bool:wide = (c.look & WIDE) != 0u16;
+        int64:k = n.v;
+        while ((k > 0i64) && (t < h.stop)) decreases k {
+            k = k - 1i64;
+            uint8:one = b[t];
+            if (one == 1u8) {
+                uint32[32]:chars = [];
+                int64:m = 0i64;
+                t = t + 1i64;
+                while ((t < h.stop) && (m < MOST_CLUSTER)) decreases (h.stop - t) { if (b[t] == 2u8) { break; } Char:q = raw char_at(b, t); chars[m] = q.c; m = m + 1i64; t = t + (is (q.size < 1i64) : 1i64 : q.size); }
+                t = t + 1i64;
+                c.text = CLUSTER | ((raw intern_cluster(words, chars[0i64...m])) =>! uint32);
+            }
+            else if (one < 128u8) { c.text = one => uint32; t = t + 1i64; }
+            else { Char:q = raw char_at(b, t); c.text = q.c; t = t + (is (q.size < 1i64) : 1i64 : q.size); }
+            drop list_push(out, c);
+            if (wide) { TermCell:s = c; s.text = 32u32; s.look = (c.look & ~WIDE) | SPACER; drop list_push(out, s); }
+        }
+    }
+    pass h;
+};
+
+// A place for `need` bytes behind the other pages of its kind
+func:block_for = int64(ColdLines->:c, int64:kind, int64:need) never fails {
+    int64:b = c.block[kind];
+    if (b >= 0i64) {
+        if (c.blocks[b].all.count - c.blocks[b].used >= need) { pass b; }
+        c.block[kind] = -1i64;
+        if (c.blocks[b].pages == 0i64) { drop free_block(c, b); }
+    }
+    if (c.spare >= 0i64) { if (c.blocks[c.spare].all.count >= need) { b = c.spare; c.spare = -1i64; c.block[kind] = b; pass b; } }
+    ByteRoom:r = raw byte_room(0i64);
+    drop room_for(@r, raw higher(need, BLOCK_BYTES));
+    if (c.no_block.count > 0i64) { b = c.no_block[c.no_block.count - 1i64]; drop list_truncate(@c.no_block, c.no_block.count - 1i64); c.blocks[b] = PackBlock{ all: move(r.all), used: 0i64, pages: 0i64 }; }
+    else { b = c.blocks.count; drop list_push(@c.blocks, PackBlock{ all: move(r.all), used: 0i64, pages: 0i64 }); }
+    c.block[kind] = b;
+    pass b;
+};
+// Nothing is in it any more. One is kept, for another one is needed soon
+func:free_block = NIL(ColdLines->:c, int64:b) never fails {
+    c.blocks[b].used = 0i64;
+    if ((c.spare < 0i64) && (c.blocks[b].all.count == BLOCK_BYTES)) { c.spare = b; pass NIL; }
+    c.blocks[b].all = raw list_init::<uint8>(0i64);
+    drop list_push(@c.no_block, b);
+    pass NIL;
+};
+func:close_page = NIL(ColdLines->:c) never fails {
+    if (c.open.at.count == 0i64) { pass NIL; }
+    int64:looks = c.open.looks.count;
+    List<uint16>:extras = raw list_init::<uint16>(0i64);
+    drop room_for(@c.open.bytes, looks * LOOK_BYTES);
+    int64:i = 0i64;
+    while (i < looks) decreases (looks - i) {
+        ColdLook:l = c.open.looks[i];
+        drop put_bytes(@c.open.bytes, c.open.bytes.used, (l.ink => int64) | ((l.paper => int64) << 32i64), 8i64);
+        drop put_bytes(@c.open.bytes, c.open.bytes.used + 8i64, l.look => int64, 4i64);
+        c.open.bytes.used = c.open.bytes.used + LOOK_BYTES;
+        if ((l.look >> 16u32) != 0u32) { drop note_extra(@extras, (l.look >> 16u32) =>! uint16); }
+        i = i + 1i64;
+    }
+    int64:size = c.open.bytes.used;
+    int64:b = raw block_for(c, WAITING, size);
+    int64:from = c.blocks[b].used;
+    discard(raw write_literals(c.blocks[b].all[from...from + size], 0i64, c.open.bytes.all[0i64...size], 0i64, size));
+    c.blocks[b].used = from + size;
+    c.blocks[b].pages = c.blocks[b].pages + 1i64;
+    ColdPage:p = ColdPage{ block: b, from: from, to: from + size, size: size, first: c.first + (c.lines - c.open.at.count), lines: c.open.at.count, looks: looks, extras: move(extras) };
+    c.bytes = c.bytes + size;
+    c.waiting = c.waiting + 1i64;
+    c.waiting_bytes = c.waiting_bytes + size;
+    int64:slot = c.pages.count;
+    if (c.free.count > 0i64) { slot = c.free[c.free.count - 1i64]; drop list_truncate(@c.free, c.free.count - 1i64); c.pages[slot] = move(p); }
+    else { drop list_push(@c.pages, move(p)); }
+    drop list_push(@c.order, slot);
+    c.open.bytes.used = 0i64;
+    drop list_clear(@c.open.at);
+    drop list_clear(@c.open.looks);
+    while ((c.lines > c.most_lines) && (c.order.count > c.gone)) decreases (c.order.count - c.gone) { drop drop_oldest(c); }
+    while ((c.waiting > 0i64) && ((c.bytes > c.most_bytes) || (c.waiting_bytes > MOST_WAITING))) decreases c.waiting { discard(raw pack_page(c)); }
+    while ((c.bytes > c.most_bytes) && (c.order.count > c.gone)) decreases (c.order.count - c.gone) { drop drop_oldest(c); }
+    pass NIL;
+};
+// The oldest page that waits for it is packed. Whether others wait, too
+pub func:pack_page = bool(ColdLines->:c) never fails {
+    if (c.waiting == 0i64) { pass false; }
+    int64:slot = c.order[c.order.count - c.waiting];
+    int64:size = c.pages[slot].size;
+    int64:need = raw lz4_block_bound(size);
+    int64:b = raw block_for(c, PACKED, need);
+    int64:from = c.blocks[b].used;
+    int64:waits = c.pages[slot].block;
+    drop room_for(@c.open.runs, size);
+    discard(raw write_literals(c.open.runs.all[0i64...size], 0i64, c.blocks[waits].all[c.pages[slot].from...c.pages[slot].to], 0i64, size));
+    int64:n = (raw lz4_block_encode(@c.table, c.open.runs.all[0i64...size], c.blocks[b].all[from...from + need])).bytes_written;
+    if ((n <= 0i64) || (n >= size)) { n = size; discard(raw write_literals(c.blocks[b].all[from...from + size], 0i64, c.open.runs.all[0i64...size], 0i64, size)); }
+    drop leave_block(c, slot);
+    c.waiting = c.waiting - 1i64;
+    c.waiting_bytes = c.waiting_bytes - size;
+    c.blocks[b].used = from + n;
+    c.blocks[b].pages = c.blocks[b].pages + 1i64;
+    c.pages[slot].block = b;
+    c.pages[slot].from = from;
+    c.pages[slot].to = from + n;
+    c.bytes = c.bytes + n;
+    pass c.waiting > 0i64;
+};
+// The page in `slot` is another one from now on
+func:forget_read = NIL(ColdLines->:c, int64:slot) never fails { int64:i = 0i64; while (i < c.read.count) decreases (c.read.count - i) { if (c.read[i].slot == slot) { c.read[i].slot = -1i64; } i = i + 1i64; } pass NIL; };
+// Its bytes aren't where they were any more
+func:leave_block = NIL(ColdLines->:c, int64:slot) never fails {
+    int64:b = c.pages[slot].block;
+    c.bytes = c.bytes - (c.pages[slot].to - c.pages[slot].from);
+    // Who takes the last page back gets its place back, too
+    if (c.blocks[b].used == c.pages[slot].to) { c.blocks[b].used = c.pages[slot].from; }
+    c.blocks[b].pages = c.blocks[b].pages - 1i64;
+    if (c.blocks[b].pages == 0i64) { if ((b == c.block[PACKED]) || (b == c.block[WAITING])) { c.blocks[b].used = 0i64; } else { drop free_block(c, b); } }
+    pass NIL;
+};
+// `waits`: it isn't packed yet
+func:drop_page = NIL(ColdLines->:c, int64:slot, bool:waits) never fails {
+    if (waits) { c.waiting = c.waiting - 1i64; c.waiting_bytes = c.waiting_bytes - c.pages[slot].size; }
+    drop leave_block(c, slot);
+    c.pages[slot].extras = raw list_init::<uint16>(0i64);
+    drop list_push(@c.free, slot);
+    drop forget_read(c, slot);
+    pass NIL;
+};
+func:drop_oldest = NIL(ColdLines->:c) never fails {
+    int64:slot = c.order[c.gone];
+    int64:n = c.pages[slot].lines;
+    drop drop_page(c, slot, c.waiting == c.order.count - c.gone);
+    c.gone = c.gone + 1i64;
+    c.first = c.first + n;
+    c.lines = c.lines - n;
+    c.index_gone = c.index_gone + n;
+    // Now and then what is no more is taken out of the two lists
+    if (c.gone >= 1024i64) { drop shift_down(@c.order, c.gone); c.gone = 0i64; }
+    if (c.index_gone >= 65536i64) { drop shift_down(@c.index, c.index_gone); c.index_gone = 0i64; }
+    pass NIL;
+};
+func:shift_down = NIL(List<int64>->:l, int64:by) never fails {
+    int64:i = by;
+    while (i < (<-l).count) decreases ((<-l).count - i) { (<-l)[i - by] = (<-l)[i]; i = i +% 1i64; }
+    drop list_truncate(l, (<-l).count - by);
+    pass NIL;
+};
+// What was written from `from` on is a line of so many cells
+func:keep_line = NIL(ColdLines->:c, int64:from, int64:cells, int64:flags) never fails {
+    drop list_push(@c.open.at, from);
+    drop list_push(@c.index, cells | (flags << 20i64));
+    c.lines = c.lines + 1i64;
+    c.flags = 0i64;
+    c.code = 0i64;
+    c.unfinished = false;
+    c.has_gap = false;
+    if ((c.open.at.count >= PAGE_LINES) || (c.open.bytes.used >= PAGE_BYTES)) { drop close_page(c); }
+    pass NIL;
+};
+// What is in `line` is a line now
+pub func:end_line = NIL(ColdLines->:c, Clusters->:words) never fails {
+    int64:from = c.open.bytes.used;
+    int64:n = c.line.count;
+    int64:flags = raw put_line(@c.open, c.line[0i64...n], c.flags, c.code, words);
+    drop list_clear(@c.line);
+    drop keep_line(c, from, n, flags);
+    pass NIL;
+};
+// `next` is the first cell of the row that an unfinished line goes on in. When it isn't wide any more, what was left free for it is a cell like the others
+pub func:fill_gap = NIL(ColdLines->:c, TermCell:next) never fails {
+    if (c.has_gap && ((next.look & WIDE) == 0u16)) { drop list_push(@c.line, c.gap); }
+    c.has_gap = false;
+    pass NIL;
+};
+// A row that has no place any more: `n` of its cells belong to the line
+pub func:add_row = NIL(ColdLines->:c, fixed TermCell[]:all, int64:n, int64:flags, int64:code, Clusters->:words) never fails {
+    fixed TermCell[]:cells = all[0i64...n];
+    // Most lines are a row, and need no place in between
+    bool:whole = !c.unfinished && ((flags & ROW_GOES_ON) == 0i64);
+    int64:i = 0i64;
+    while (!whole && (i < cells.len)) decreases (cells.len - i) { drop list_push(@c.line, cells[i]); i = i +% 1i64; }
+    c.flags = c.flags | (flags & ROW_MARKS);
+    if (c.unfinished && ((flags & ROW_GOES_ON) == 0i64) && (raw is_paper(cells))) { c.flags = c.flags | LINE_KEEPS_PAPER; }
+    if ((flags & ROW_HAS_CODE) != 0i64) { c.code = code; }
+    c.unfinished = true;
+    c.has_gap = false;
+    if (((flags & ROW_GOES_ON) != 0i64) && (c.line.count < MOST_LINE_CELLS)) {
+        if (n < all.len) { c.has_gap = true; c.gap = BLANK; c.gap.paper = all[n].paper; }
+        pass NIL;
+    }
+    if (!whole) { drop end_line(c, words); pass NIL; }
+    int64:from = c.open.bytes.used;
+    int64:kinds = raw put_line(@c.open, cells, c.flags, c.code, words);
+    drop keep_line(c, from, n, kinds);
+    pass NIL;
+};
+// Everything is forgotten, but not how many lines there have been
+pub func:forget_lines = NIL(ColdLines->:c) never fails {
+    while (c.order.count > c.gone) decreases (c.order.count - c.gone) { drop drop_oldest(c); }
+    c.first = c.first + c.lines;
+    c.lines = 0i64;
+    c.taken = c.taken + 1i64;
+    drop list_clear(@c.index);
+    c.index_gone = 0i64;
+    c.open.bytes.used = 0i64;
+    drop list_clear(@c.open.at);
+    drop list_clear(@c.open.looks);
+    drop list_clear(@c.line);
+    c.flags = 0i64; c.code = 0i64; c.unfinished = false; c.has_gap = false;
+    pass NIL;
+};
+
+func:unpack = NIL(ColdPage->:p, fixed uint8[]:packed, ByteRoom->:bytes, List<int64>->:at, List<ColdLook>->:looks) never fails {
+    drop list_clear(at);
+    drop list_clear(looks);
+    bytes.used = 0i64;
+    drop room_for(bytes, p.size);
+    if (packed.len < p.size) { discard(raw lz4_block_decode(packed, bytes.all[0i64...p.size])); }
+    else { discard(raw write_literals(bytes.all[0i64...p.size], 0i64, packed, 0i64, p.size)); }
+    bytes.used = p.size - (p.looks * LOOK_BYTES);
+    fixed uint8[]:all = bytes.all[0i64...p.size];
+    int64:i = bytes.used;
+    while (i < p.size) decreases (p.size - i) { drop list_push(looks, ColdLook{ ink: raw four_at(all, i), paper: raw four_at(all, i + 4i64), look: raw four_at(all, i + 8i64) }); i = i + LOOK_BYTES; }
+    int64:from = 0i64;
+    int64:left = p.lines;
+    while (left > 0i64) decreases left {
+        left = left - 1i64;
+        drop list_push(at, from);
+        LineHead:h = raw head_at(all, from);
+        Small:many = raw small_at(all, h.stop);
+        from = many.at;
+        int64:k = many.v;
+        while (k > 0i64) decreases k { k = k - 1i64; from = (raw small_at(all, (raw small_at(all, from)).at)).at; }
+    }
+    pass NIL;
+};
+// The place in `read` where the page is that has the line `n`. One of the four that nobody has asked for the longest is taken for it
+func:read_page = int64(ColdLines->:c, int64:n) never fails {
+    // Pages have at most PAGE_LINES lines, and few have less
+    int64:low = c.gone;
+    int64:high = c.order.count - 1i64;
+    while (low < high) decreases (high - low) { int64:m = (low + high + 1i64) / 2i64; if (c.pages[c.order[m]].first <= n) { low = m; } else { high = m - 1i64; } }
+    int64:slot = c.order[low];
+    c.clock = c.clock + 1i64;
+    int64:oldest = 0i64;
+    int64:i = 0i64;
+    while (i < c.read.count) decreases (c.read.count - i) {
+        if (c.read[i].slot == slot) { c.read[i].used = c.clock; pass i; }
+        if (c.read[i].used < c.read[oldest].used) { oldest = i; }
+        i = i + 1i64;
+    }
+    if (c.read.count < 4i64) { drop list_push(@c.read, ReadPage{ slot: -1i64, bytes: raw byte_room(1024i64), at: raw list_init::<int64>(PAGE_LINES), looks: raw list_init::<ColdLook>(16i64), used: 0i64 }); oldest = c.read.count - 1i64; }
+    drop unpack(@c.pages[slot], c.blocks[c.pages[slot].block].all[c.pages[slot].from...c.pages[slot].to], @c.read[oldest].bytes, @c.read[oldest].at, @c.read[oldest].looks);
+    c.read[oldest].slot = slot;
+    c.read[oldest].used = c.clock;
+    pass oldest;
+};
+// How many lines there are, with the one that hasn't ended
+pub func:lines_there = int64(ColdLines->:c) never fails { pass c.lines + (is (c.unfinished) : 1i64 : 0i64); };
+func:is_last_page = bool(ColdLines->:c, int64:n) never fails { pass n >= c.first + (c.lines - c.open.at.count); };
+// The cells of the line `n`, a number of all that there have been, behind what is in `out`; and its flags and code as a row
+pub func:read_line = TermRow(ColdLines->:c, int64:n, Clusters->:words, List<TermCell>->:out) never fails {
+    if ((n < c.first) || (n >= c.first + (raw lines_there(c)))) { pass TermRow{ slot: 0i64, stamp: 0i64, flags: 0i64, code: 0i64, used: 0i64 }; }
+    if (n == c.first + c.lines) {
+        int64:i = 0i64;
+        while (i < c.line.count) decreases (c.line.count - i) { drop list_push(out, c.line[i]); i = i +% 1i64; }
+        pass TermRow{ slot: 0i64, stamp: 0i64, flags: c.flags | ROW_GOES_ON, code: c.code, used: 0i64 };
+    }
+    LineHead:h = LineHead{ cells: 0i64, flags: 0i64, code: 0i64, text: 0i64, stop: 0i64 };
+    if (raw is_last_page(c, n)) { h = raw take_line(c.open.bytes.all[0i64...c.open.bytes.used], c.open.at[n - (c.first + (c.lines - c.open.at.count))], c.open.looks[0i64...c.open.looks.count], words, out); }
+    else {
+        int64:r = raw read_page(c, n);
+        int64:k = n - c.pages[c.read[r].slot].first;
+        h = raw take_line(c.read[r].bytes.all[0i64...c.read[r].bytes.used], c.read[r].at[k], c.read[r].looks[0i64...c.read[r].looks.count], words, out);
+    }
+    pass TermRow{ slot: 0i64, stamp: 0i64, flags: h.flags & ROW_MARKS, code: h.code, used: 0i64 };
+};
+// How the command ended that the line `n` has a mark of
+pub func:code_of_line = int64(ColdLines->:c, int64:n) never fails {
+    if ((n < c.first) || (n > c.first + c.lines)) { pass 0i64; }
+    if (n == c.first + c.lines) { pass c.code; }
+    if (raw is_last_page(c, n)) { pass (raw head_at(c.open.bytes.all[0i64...c.open.bytes.used], c.open.at[n - (c.first + (c.lines - c.open.at.count))])).code; }
+    int64:r = raw read_page(c, n);
+    pass (raw head_at(c.read[r].bytes.all[0i64...c.read[r].bytes.used], c.read[r].at[n - c.pages[c.read[r].slot].first])).code;
+};
+// The text of a line for who looks for something in it: where it begins and ends in `out`, and what it is without its clusters' marks
+pub func:text_of_line = NIL(ColdLines->:c, int64:n, Clusters->:words, List<uint8>->:out) never fails {
+    if ((n < c.first) || (n >= c.first + c.lines)) { pass NIL; }
+    if (raw is_last_page(c, n)) { drop plain_text(c.open.bytes.all[0i64...c.open.bytes.used], c.open.at[n - (c.first + (c.lines - c.open.at.count))], out); pass NIL; }
+    int64:r = raw read_page(c, n);
+    drop plain_text(c.read[r].bytes.all[0i64...c.read[r].bytes.used], c.read[r].at[n - c.pages[c.read[r].slot].first], out);
+    pass NIL;
+};
+// Whether the text `part`, which is ASCII and small where `any_case`, can be in the line `n`. Only who reads the cells knows whether it is
+pub func:may_have = bool(ColdLines->:c, int64:n, fixed uint8[]:part, bool:any_case) never fails {
+    if ((n < c.first) || (n >= c.first + c.lines)) { pass false; }
+    if (part.len == 0i64) { pass true; }
+    if (raw is_last_page(c, n)) { pass (raw has_part(c.open.bytes.all[0i64...c.open.bytes.used], c.open.at[n - (c.first + (c.lines - c.open.at.count))], part, any_case)); }
+    int64:r = raw read_page(c, n);
+    pass (raw has_part(c.read[r].bytes.all[0i64...c.read[r].bytes.used], c.read[r].at[n - c.pages[c.read[r].slot].first], part, any_case));
+};
+func:small_byte = uint8(uint8:b) pure never fails { pass is ((b >= 65u8) && (b <= 90u8)) : b + 32u8 : b; };
+func:has_part = bool(fixed uint8[]:b, int64:at, fixed uint8[]:part, bool:any_case) never fails {
+    LineHead:h = raw head_at(b, at);
+    if ((h.flags & LINE_HAS_CLUSTERS) != 0i64) { pass true; }
+    fixed uint8[]:x = b[h.text...h.stop];
+    uint8:first = part[0i64];
+    // A letter has two forms, and the bit 32 is all that is different
+    bool:letter = any_case && (first >= 97u8) && (first <= 122u8);
+    uint8:bit = is (letter) : 32u8 : 0u8;
+    int64:last = x.len - part.len;
+    int64:i = 0i64;
+    while (i <= last) decreases (last + 1i64 - i) {
+        if ((x[i] | bit) == first) {
+            int64:k = 1i64;
+            while (k < part.len) decreases (part.len - k) { uint8:v = x[i + k]; if ((is (any_case) : raw small_byte(v) : v) != part[k]) { break; } k = k + 1i64; }
+            if (k >= part.len) { pass true; }
+        }
+        i = i +% 1i64;
+    }
+    pass false;
+};
+func:plain_text = NIL(fixed uint8[]:b, int64:at, List<uint8>->:out) never fails {
+    LineHead:h = raw head_at(b, at);
+    bool:clusters = (h.flags & LINE_HAS_CLUSTERS) != 0i64;
+    int64:i = h.text;
+    while (i < h.stop) decreases (h.stop - i) { if (!(clusters && (b[i] < 3u8))) { drop list_push(out, b[i]); } i = i +% 1i64; }
+    pass NIL;
+};
+// How many cells a line has, and its flags, without reading it
+#[derive(Copy)]
+pub struct:LineFacts = { int64:cells; int64:flags; bool:odd; };
+pub func:line_facts = LineFacts(ColdLines->:c, int64:n) never fails {
+    int64:i = n - c.first;
+    if (i == c.lines) { pass LineFacts{ cells: c.line.count, flags: c.flags | ROW_GOES_ON, odd: true }; }
+    if ((i < 0i64) || (i > c.lines)) { pass LineFacts{ cells: 0i64, flags: 0i64, odd: false }; }
+    int64:v = c.index[c.index_gone + i];
+    pass LineFacts{ cells: v & 1048575i64, flags: (v >> 20i64) & ROW_MARKS, odd: ((v >> 20i64) & LINE_IS_ODD) != 0i64 };
+};
+// The last line that has ended is taken out again, and its cells are behind what is in `out`. There has to be one
+pub func:take_back = TermRow(ColdLines->:c, Clusters->:words, List<TermCell>->:out) never fails {
+    if (c.open.at.count == 0i64) {
+        int64:slot = c.order[c.order.count - 1i64];
+        drop unpack(@c.pages[slot], c.blocks[c.pages[slot].block].all[c.pages[slot].from...c.pages[slot].to], @c.open.bytes, @c.open.at, @c.open.looks);
+        drop drop_page(c, slot, c.waiting > 0i64);
+        drop list_truncate(@c.order, c.order.count - 1i64);
+    }
+    int64:at = c.open.at[c.open.at.count - 1i64];
+    LineHead:h = raw take_line(c.open.bytes.all[0i64...c.open.bytes.used], at, c.open.looks[0i64...c.open.looks.count], words, out);
+    c.open.bytes.used = at;
+    drop list_truncate(@c.open.at, c.open.at.count - 1i64);
+    drop list_truncate(@c.index, c.index.count - 1i64);
+    c.lines = c.lines - 1i64;
+    c.taken = c.taken + 1i64;
+    pass TermRow{ slot: 0i64, stamp: 0i64, flags: h.flags & ROW_MARKS, code: h.code, used: 0i64 };
+};
+// And so is the one that hasn't
+pub func:take_unfinished = TermRow(ColdLines->:c, List<TermCell>->:out) never fails {
+    TermRow:r = TermRow{ slot: 0i64, stamp: 0i64, flags: c.flags | ROW_GOES_ON, code: c.code, used: 0i64 };
+    c.taken = c.taken + 1i64;
+    int64:i = 0i64;
+    while (i < c.line.count) decreases (c.line.count - i) { drop list_push(out, c.line[i]); i = i +% 1i64; }
+    drop list_clear(@c.line);
+    c.flags = 0i64; c.code = 0i64; c.unfinished = false; c.has_gap = false;
+    pass r;
+};
+// What all of it takes in memory
+pub func:cold_memory = int64(ColdLines->:c) never fails {
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i < c.blocks.count) decreases (c.blocks.count - i) { n = n + c.blocks[i].all.count; i = i + 1i64; }
+    pass n + c.open.bytes.all.count + (8i64 * (c.index.count - c.index_gone)) + (16i64 * c.line.count) + (144i64 * (c.order.count - c.gone));
+};

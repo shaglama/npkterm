@@ -1,0 +1,193 @@
+mod:term_state;
+
+// Everything that a terminal knows, and the few steps that all of its parts take.
+use "../contracts/term_types.npk".*;
+use "../parser/vt_parser.npk".*;
+use "../protocols/term_pictures.npk".{Pictures, no_pictures};
+use "./cold_lines.npk".*;
+use "./page.npk".*;
+use "./words.npk".*;
+
+// Where the next character goes, and how it looks. ESC 7 keeps one of these for each screen
+#[derive(Copy)]
+pub struct:Cursor = {
+    int64:x; int64:y;
+    bool:waits;                                 // the last column is full, and the next character begins another row first
+    TermCell:pen;                               // without a text. Its extra is made of the next two
+    int64:link; uint32:line;
+    int64:drawing;                              // bit i: G(i) has the characters for drawing lines
+    int64:shift;                                // which one of G0 and G1 is used
+    bool:origin;
+};
+pub fixed Cursor:NEW_CURSOR = Cursor{ x: 0i64, y: 0i64, waits: false, pen: BLANK, link: 0i64, line: USUAL, drawing: 0i64, shift: 0i64, origin: false };
+
+// A place in the text, which stays where it is while the text moves: in a line that is out of sight for long, or in a row that is still cells
+#[derive(Copy)]
+pub struct:Anchor = { bool:cold; int64:line; int64:cell; };     // a line's number, or a row's: `passed` of the page and then from the oldest one
+#[derive(Copy)]
+pub enum:ChooseBy = { Cell; Word; Line; Block; Output; };
+#[derive(Copy)]
+pub struct:Chosen = { bool:some; ChooseBy:how; bool:turned; Anchor:from; Anchor:to; int64:left; int64:right; int64:begun; };        // both are in it, and `from` is never behind `to`. `turned`: somebody began at `to`. A block is whole rows, the columns from `left` to before `right` of them, and `begun` is where somebody began
+pub fixed Anchor:NOWHERE = Anchor{ cold: true, line: -1i64, cell: 0i64 };
+pub fixed Chosen:NOTHING_CHOSEN = Chosen{ some: false, how: ChooseBy.Cell, turned: false, from: NOWHERE, to: NOWHERE, left: 0i64, right: 0i64, begun: 0i64 };
+
+// The keyboard of Kitty: sixteen flags at most, one upon the other, for each screen
+#[derive(Copy)]
+pub struct:KeyStack = { int64[16]:flags; int64:count; };
+pub fixed KeyStack:NO_KEYS = KeyStack{ flags: [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64], count: 0i64 };
+
+pub fixed int64:COLOR_INK = 256i64;             // of `colors`, behind those of the palette
+pub fixed int64:COLOR_PAPER = 257i64;
+pub fixed int64:COLOR_CURSOR = 258i64;
+pub struct:Terminal = {
+    VtParser:parser;
+    Page:main; Page:other; bool:alternate;
+    int64:cols; int64:high;
+    Cursor:at; Cursor:kept; Cursor:kept_other;
+    int64:top; int64:bottom;                    // the rows that scroll, both included
+    int64:top_other; int64:bottom_other;        // and those of the screen that isn't used
+    int64:modes;
+    MouseMode:mouse;
+    CursorShape:shape;
+    List<bool>:tabs;
+    int64:stamp;                                // the last one that a row got
+    Clusters:words; Extras:extras; ColdLines:cold;
+    // What was written last, for characters that belong to the one before them, and for REP
+    int64:grapheme; int64:last_x; int64:last_y; uint32:last; bool:last_wide;
+    List<uint32>:colors; List<uint32>:first_colors; int64:colors_stamp;
+    KeyStack:keys; KeyStack:keys_other;
+    List<uint8>:title; List<uint8>:titles; List<int64>:titles_at;
+    List<uint8>:folder;
+    List<uint8>:host;                           // what this machine is called, for folders and links that name one
+    List<TermEvent>:events; List<uint8>:said;
+    List<uint8>:answers;                        // to what the program has asked
+    bool:focused; bool:may_read;                // may_read: a program can ask for the clipboard at all
+    int64:mods_down; int64:lock_was;            // modifiers that are held, one bit for each key from Shift on the left, and whether a lock was on before its key went down
+    int64:buttons_down; int64:mouse_x; int64:mouse_y;           // of the mouse, bit i for button i, and where the program thinks that it is
+    bool:dark;
+    int64:now_us; int64:sync_since; int64:bell_at;
+    bool:wants_frame;                           // somebody waits for the program to say that it has drawn everything (? 2026)
+    int64:cell_width; int64:cell_height;        // in pixels of the screen, or 0 when nobody knows
+    Chosen:chosen;
+    Anchor:view;                                // the first row that is seen, or NOWHERE: the screen itself
+    Pictures:pictures;
+    int64:cells_written;                        // for tests: what a sequence has cost
+    TermLimits:limits;
+    // A line that is out of sight for long and that somebody looks at, and how many rows all of them were when somebody counted
+    int64:seen_line; List<TermCell>:seen_cells;
+    int64:counted_first; int64:counted_to; int64:counted_cols; int64:counted_rows;
+};
+pub fixed int64:MOST_ANSWERS = 65536i64;
+pub fixed int64:MOST_TITLES = 8i64;
+
+// The 256 colours as xterm has them: sixteen, a cube of 6 x 6 x 6, and greys
+pub func:palette_color = uint32(int64:n) pure never fails {
+    fixed uint32[16]:FIRST = [3027513u32, 15229034u32, 8177010u32, 15252307u32, 7252208u32, 13079274u32, 6277323u32, 13159636u32, 8028816u32, 16743301u32, 10544790u32, 16769155u32, 10143743u32, 14988799u32, 9430760u32, 16777215u32];
+    if (n < 16i64) { pass FIRST[n & 15i64]; }
+    if (n < 232i64) {
+        int64:k = n - 16i64;
+        int64:r = k / 36i64;
+        int64:g = (k / 6i64) % 6i64;
+        int64:b = k % 6i64;
+        pass ((((is (r == 0i64) : 0i64 : (40i64 * r) + 55i64) << 16i64) | ((is (g == 0i64) : 0i64 : (40i64 * g) + 55i64) << 8i64) | (is (b == 0i64) : 0i64 : (40i64 * b) + 55i64)) =>! uint32);
+    }
+    int64:v = (10i64 * (n - 232i64)) + 8i64;
+    pass ((v * 65793i64) =>! uint32);
+};
+func:lower_of = int64(int64:a, int64:b) pure never fails { pass is (a < b) : a : b; };
+func:higher_of = int64(int64:a, int64:b) pure never fails { pass is (a > b) : a : b; };
+pub func:between = int64(int64:v, int64:least, int64:most) pure never fails { pass (is (v < least) : least : (is (v > most) : most : v)); };
+// How many rows above the screen are kept as cells: fewer where they're very wide
+pub func:rows_above = int64(int64:cols, int64:hot) pure never fails { pass (raw lower_of(raw higher_of(hot, 0i64), 1048576i64 / cols)); };
+pub func:new_terminal = Terminal(int64:cols, int64:high, TermLimits:limits) never fails {
+    int64:w = raw between(cols, 1i64, MOST_COLS);
+    int64:h = raw between(high, 1i64, MOST_ROWS);
+    Terminal:t = Terminal{
+        parser: raw vt_parser(), main: raw new_page(w, h, raw rows_above(w, limits.hot_rows), 1i64), other: raw new_page(w, h, 0i64, 1i64), alternate: false, cols: w, high: h,
+        at: NEW_CURSOR, kept: NEW_CURSOR, kept_other: NEW_CURSOR, top: 0i64, bottom: h - 1i64, top_other: 0i64, bottom_other: h - 1i64, modes: FIRST_MODES, mouse: MouseMode.Off, shape: CursorShape.Block, tabs: raw list_init::<bool>(w), stamp: 1i64,
+        words: raw no_clusters(), extras: raw no_extras(), cold: raw cold_lines(limits.cold_lines, limits.cold_bytes), grapheme: -1i64, last_x: -1i64, last_y: -1i64, last: 0u32, last_wide: false,
+        colors: raw list_init::<uint32>(259i64), first_colors: raw list_init::<uint32>(259i64), colors_stamp: 0i64, keys: NO_KEYS, keys_other: NO_KEYS,
+        title: raw list_init::<uint8>(64i64), titles: raw list_init::<uint8>(64i64), titles_at: raw list_init::<int64>(MOST_TITLES), folder: raw list_init::<uint8>(64i64), host: raw list_init::<uint8>(0i64),
+        events: raw list_init::<TermEvent>(8i64), said: raw list_init::<uint8>(64i64), answers: raw list_init::<uint8>(64i64), focused: true, may_read: false, mods_down: 0i64, lock_was: 0i64, buttons_down: 0i64, mouse_x: -1i64, mouse_y: -1i64, dark: true,
+        now_us: 0i64, sync_since: 0i64, bell_at: -1000000i64, wants_frame: false, cell_width: 0i64, cell_height: 0i64, chosen: NOTHING_CHOSEN, view: NOWHERE, pictures: raw no_pictures(limits.picture_bytes), cells_written: 0i64, limits: limits,
+        seen_line: -1i64, seen_cells: raw list_init::<TermCell>(0i64), counted_first: 0i64, counted_to: 0i64, counted_cols: 0i64, counted_rows: 0i64
+    };
+    drop usual_tabs(@t, 0i64);
+    int64:i = 0i64;
+    while (i < 256i64) decreases (256i64 - i) { drop list_push(@t.first_colors, raw palette_color(i)); i = i + 1i64; }
+    drop list_push(@t.first_colors, 14540253u32);
+    drop list_push(@t.first_colors, 1579032u32);
+    drop list_push(@t.first_colors, 14540253u32);
+    i = 0i64;
+    while (i < 259i64) decreases (259i64 - i) { drop list_push(@t.colors, t.first_colors[i]); i = i + 1i64; }
+    pass move(t);
+};
+// A stop in every eighth column, from `from` on
+pub func:usual_tabs = NIL(Terminal->:t, int64:from) never fails {
+    int64:i = from;
+    drop list_truncate(@t.tabs, from);
+    while (i < t.cols) decreases (t.cols - i) { drop list_push(@t.tabs, (i & 7i64) == 0i64); i = i + 1i64; }
+    pass NIL;
+};
+
+pub func:has_mode = bool(Terminal->:t, int64:mode) never fails { pass (t.modes & mode) != 0i64; };
+pub func:set_mode = NIL(Terminal->:t, int64:mode, bool:to) never fails { t.modes = is (to) : t.modes | mode : t.modes & ~mode; pass NIL; };
+// The screen that is written to
+pub func:page_of = Page->(Terminal->:t) never fails { if (t.alternate) { pass @t.other; } pass @t.main; };
+pub func:next_stamp = int64(Terminal->:t) never fails { t.stamp = t.stamp + 1i64; pass t.stamp; };
+// Something in this row is different now
+pub func:mark_row = NIL(Terminal->:t, int64:row) never fails { int64:s = raw next_stamp(t); Page->:p = raw page_of(t); p.rows[row].stamp = s; p.rows[row].used = p.cols; pass NIL; };
+// The same where nothing from `to` on was written
+pub func:mark_written = NIL(Terminal->:t, int64:row, int64:to) never fails { int64:s = raw next_stamp(t); Page->:p = raw page_of(t); p.rows[row].stamp = s; if (p.rows[row].used < to) { p.rows[row].used = to; } pass NIL; };
+// What is left where something is taken away: nothing, on the paper that is used just now
+pub func:eraser = TermCell(Terminal->:t) never fails { TermCell:c = BLANK; c.paper = t.at.pen.paper; pass c; };
+
+// --- Events
+pub func:tell = NIL(Terminal->:t, TermEventKind:kind, fixed uint8[]:text, int64:a, int64:b) never fails {
+    // Nobody has listened for long
+    if ((t.events.count >= 4096i64) || (t.said.count > 4194304i64)) { pass NIL; }
+    int64:from = t.said.count;
+    int64:i = 0i64;
+    while (i < text.len) decreases (text.len - i) { drop list_push(@t.said, text[i]); i = i + 1i64; }
+    drop list_push(@t.events, TermEvent{ kind: kind, from: from, to: t.said.count, a: a, b: b });
+    pass NIL;
+};
+pub func:event_text = fixed uint8[](Terminal->:t, TermEvent:e) never fails { pass t.said[e.from...e.to]; };
+pub func:forget_events = NIL(Terminal->:t) never fails { drop list_clear(@t.events); drop list_clear(@t.said); pass NIL; };
+
+// --- What is chosen
+pub func:is_before = bool(Anchor:a, Anchor:b) pure never fails {
+    if (a.cold != b.cold) { pass a.cold; }
+    if (a.line != b.line) { pass a.line < b.line; }
+    pass a.cell < b.cell;
+};
+// Nothing is chosen any more when something is written over it
+pub func:touch = NIL(Terminal->:t, int64:y, int64:x0, int64:x1) never fails {
+    if (!t.chosen.some) { pass NIL; }
+    Page->:p = raw page_of(t);
+    int64:row = p.passed + (p.count - p.high) + y;
+    if ((raw is_before(t.chosen.to, Anchor{ cold: false, line: row, cell: x0 })) || (raw is_before(Anchor{ cold: false, line: row, cell: x1 - 1i64 }, t.chosen.from))) { pass NIL; }
+    t.chosen.some = false;
+    pass NIL;
+};
+// The row `k` of the main screen, from the oldest one, goes to the cold lines: those that stand in it do, too
+// `last`: the last of its cells where another row of the same line follows, for a free cell in front of something wide isn't there any more
+func:carry = Anchor(Anchor:a, int64:row, int64:line, int64:before, int64:last) pure never fails {
+    if (a.cold || (a.line != row)) { pass a; }
+    pass Anchor{ cold: true, line: line, cell: before + (is (a.cell > last) : last : a.cell) };
+};
+pub func:save_oldest = NIL(Terminal->:t) never fails {
+    int64:row = raw place_in_ring(@t.main, 0i64);
+    drop fill_gap(@t.cold, t.main.cells[t.main.rows[row].slot]);
+    TermRow:r = t.main.rows[row];
+    int64:n = raw share_of_row(@t.main, 0i64, t.cold.unfinished);
+    fixed TermCell[]:cells = raw cells_in(@t.main, row);
+    int64:line = t.cold.first + t.cold.lines;
+    int64:before = is (t.cold.unfinished) : t.cold.line.count : 0i64;
+    int64:last = is ((r.flags & ROW_GOES_ON) != 0i64) : n : MOST_COLS;
+    t.chosen.from = raw carry(t.chosen.from, t.main.passed, line, before, last);
+    t.chosen.to = raw carry(t.chosen.to, t.main.passed, line, before, last - 1i64);
+    t.view = raw carry(t.view, t.main.passed, line, before, last);
+    drop add_row(@t.cold, cells, n, r.flags, r.code, @t.words);
+    pass NIL;
+};

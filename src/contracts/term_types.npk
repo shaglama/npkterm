@@ -1,0 +1,111 @@
+mod:term_types;
+
+// What a terminal is made of: cells, rows, modes, and what it tells the program around it.
+
+// --- Cells. Sixteen bytes: the character, two colours, how it looks, and what else there is to it
+
+// Bit 31 of `text`: the rest is the number of a cluster, which is several characters that are one for the eye. Otherwise it's one character, and a space where nothing is
+pub fixed uint32:CLUSTER = 2147483648u32;
+// Bit 31 of a colour: the rest is a number of the palette, or 256 for the one that the terminal has anyway. Otherwise it's red, green and blue
+pub fixed uint32:PALETTE = 2147483648u32;
+pub fixed uint32:USUAL = 2147483904u32;
+pub fixed uint16:BOLD = 1u16;
+pub fixed uint16:FAINT = 2u16;
+pub fixed uint16:ITALIC = 4u16;
+pub fixed uint16:BLINK = 8u16;
+pub fixed uint16:INVERSE = 16u16;
+pub fixed uint16:HIDDEN = 32u16;
+pub fixed uint16:STRUCK = 64u16;
+pub fixed uint16:OVERLINE = 128u16;
+pub fixed uint16:UNDERLINES = 1792u16;          // three bits: none, one line, two, a wave, points, strokes
+pub fixed uint16:UNDERLINE_ONE = 256u16;
+pub fixed uint16:WIDE = 2048u16;                // it has two cells, and this is the first one
+pub fixed uint16:SPACER = 4096u16;              // the second one; or, at the end of a row, a cell that had no room for something wide, which is in the next row
+pub fixed uint16:GOES_WITH = 8192u16;           // more of the letters before it than two cells can hold: they're shaped together
+pub fixed uint16:KINDS = 49152u16;              // two bits, from OSC 133: what a command has said (0), a prompt, or what somebody has written
+pub fixed uint16:KIND_PROMPT = 16384u16;
+pub fixed uint16:KIND_INPUT = 32768u16;
+#[derive(Copy)]
+pub struct:TermCell = { uint32:text; uint32:ink; uint32:paper; uint16:look; uint16:extra; };       // `extra`: 0, or the number of a link and of a colour for underlines
+// The same as two numbers, which is how many of them are moved fast: text and ink, and paper, look and extra
+#[derive(Copy)]
+pub struct:TwoWords = { uint64:first; uint64:second; };
+pub func:as_words = TwoWords(TermCell:c) pure never fails { pass TwoWords{ first: (c.text => uint64) | ((c.ink => uint64) << 32u64), second: (c.paper => uint64) | ((c.look => uint64) << 32u64) | ((c.extra => uint64) << 48u64) }; };
+pub fixed TermCell:BLANK = TermCell{ text: 32u32, ink: USUAL, paper: USUAL, look: 0u16, extra: 0u16 };
+
+// --- Rows
+pub fixed int64:ROW_GOES_ON = 1i64;             // its text goes on in the next row: there was no newline
+pub fixed int64:ROW_PROMPT = 2i64;              // OSC 133 ; A: a prompt begins here
+pub fixed int64:ROW_INPUT = 4i64;               // B: what somebody writes begins here
+pub fixed int64:ROW_OUTPUT = 8i64;              // C: what the command says begins here
+pub fixed int64:ROW_DONE = 16i64;               // D: here, or in front of it, a command has ended
+pub fixed int64:ROW_HAS_CODE = 32i64;           // and `code` is how
+pub fixed int64:LINE_KEEPS_PAPER = 64i64;       // of a line: its last row has nothing but paper in it, and is one nevertheless
+pub fixed int64:ROW_MARKS = 126i64;
+#[derive(Copy)]
+pub struct:TermRow = { int64:slot; int64:stamp; int64:flags; int64:code; int64:used; };     // where its cells are, a number that is another one whenever something in it has changed, and from where on all of its cells are BLANK
+
+// --- Modes
+pub fixed int64:MODE_INSERT = 1i64;             // 4
+pub fixed int64:MODE_NEWLINE = 2i64;            // 20
+pub fixed int64:MODE_CURSOR_KEYS = 4i64;        // ? 1
+pub fixed int64:MODE_ORIGIN = 8i64;             // ? 6
+pub fixed int64:MODE_WRAP = 16i64;              // ? 7
+pub fixed int64:MODE_BLINK = 32i64;             // ? 12
+pub fixed int64:MODE_CURSOR = 64i64;            // ? 25
+pub fixed int64:MODE_KEYPAD = 128i64;           // ESC =
+pub fixed int64:MODE_ALTERNATE = 256i64;        // ? 47, 1047 and 1049
+pub fixed int64:MODE_FOCUS = 512i64;            // ? 1004
+pub fixed int64:MODE_MOUSE_SGR = 1024i64;       // ? 1006
+pub fixed int64:MODE_MOUSE_PIXELS = 2048i64;    // ? 1016
+pub fixed int64:MODE_WHEEL_KEYS = 4096i64;      // ? 1007
+pub fixed int64:MODE_PASTE = 8192i64;           // ? 2004
+pub fixed int64:MODE_SYNC = 16384i64;           // ? 2026
+pub fixed int64:MODE_THEME = 32768i64;          // ? 2031
+pub fixed int64:MODE_RESIZE = 65536i64;         // ? 2048
+pub fixed int64:MODE_REVERSE = 131072i64;       // ? 5
+pub fixed int64:FIRST_MODES = 4176i64;          // wrap, a cursor that is seen, and the wheel
+
+#[derive(Copy)]
+pub enum:CursorShape = { Block; Underline; Bar; };
+#[derive(Copy)]
+pub enum:MouseMode = { Off; Press; Drag; Any; };                // 1000, 1002, 1003
+
+// --- Limits. Whatever a program sends, no more than this is kept of it
+pub fixed int64:MOST_COLS = 1000i64;
+pub fixed int64:MOST_ROWS = 1000i64;
+#[derive(Copy)]
+pub struct:TermLimits = {
+    int64:hot_rows;                             // that have scrolled out of sight and are still cells
+    int64:cold_lines;                           // behind them, packed
+    int64:cold_bytes;
+    int64:picture_bytes;
+};
+pub fixed TermLimits:USUAL_LIMITS = TermLimits{ hot_rows: 512i64, cold_lines: 100000i64, cold_bytes: 67108864i64, picture_bytes: 67108864i64 };
+pub fixed int64:MOST_CLUSTER = 32i64;           // characters of a cluster
+pub fixed int64:MOST_LINE_CELLS = 65536i64;     // of a line that never ends, until another begins anyway
+pub fixed int64:MOST_TITLE = 1024i64;           // bytes
+pub fixed int64:MOST_LINK = 2083i64;
+pub fixed int64:MOST_LINK_ID = 250i64;
+
+// --- What the program around it hears
+#[derive(Copy)]
+pub enum:TermEventKind = {
+    Title;                                      // `text` is the new one
+    Bell;
+    Folder;                                     // the shell is in the folder `text` now
+    Copy;                                       // the program wants `text` in the clipboard; `a` is 1 for what is chosen with the mouse
+    Ask;                                        // it wants to read the clipboard: only where the host allows that at all
+    Link;                                       // somebody has pressed a link to `text`
+    Source;                                     // somebody has pressed a place in a file: `text` is its name, `a` the line and `b` the column
+    Done;                                       // a command has ended, with the code `a`
+    Ended;                                      // the program itself has ended, with the code `a`, or by the signal `b`
+    Refused;                                    // `text` wasn't written to the program, for too much is waiting
+};
+#[derive(Copy)]
+pub struct:TermEvent = { TermEventKind:kind; int64:from; int64:to; int64:a; int64:b; };          // its text is a part of the terminal's `said`
+
+pub error:ETrmTty;                              // no pseudoterminal
+pub error:ETrmNoTrampoline;                     // npkterm-ptyexec isn't where it should be
+pub error:ETrmSpawn;
+pub error:ETrmTooLong;                          // more arguments or a longer environment than a program can be given

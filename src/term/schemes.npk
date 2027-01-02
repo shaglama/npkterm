@@ -1,0 +1,31 @@
+mod:schemes;
+
+// The colours of a terminal, for a dark window and for a light one. What a program has changed stays as it is.
+use "../contracts/term_types.npk".*;
+use "./answers.npk".{report_theme};
+use "./term_state.npk".*;
+
+// On something light the sixteen colours are darker, so that each of them but the last one is at least 4.5 : 1 from white
+func:light_color = uint32(int64:n) pure never fails {
+    fixed uint32[16]:FIRST = [2830134u32, 11740702u32, 1732142u32, 8016384u32, 2056127u32, 9060264u32, 1010549u32, 6054766u32, 7041664u32, 13120043u32, 2261050u32, 9199872u32, 2911190u32, 10243264u32, 1342857u32, 9147036u32];
+    pass is (n < 16i64) : FIRST[n & 15i64] : raw palette_color(n);
+};
+pub func:use_scheme = NIL(Terminal->:t, bool:dark, uint32:ink, uint32:paper, uint32:cursor) never fails {
+    int64:i = 0i64;
+    bool:other = false;
+    while (i < 259i64) decreases (259i64 - i) {
+        uint32:c = is (dark) : raw palette_color(i & 255i64) : raw light_color(i & 255i64);
+        if (i == COLOR_INK) { c = ink & 16777215u32; }
+        if (i == COLOR_PAPER) { c = paper & 16777215u32; }
+        if (i == COLOR_CURSOR) { c = cursor & 16777215u32; }
+        if (t.first_colors[i] != c) {
+            if (t.colors[i] == t.first_colors[i]) { t.colors[i] = c; }
+            t.first_colors[i] = c;
+            other = true;
+        }
+        i = i + 1i64;
+    }
+    if (other) { t.colors_stamp = t.colors_stamp + 1i64; }
+    if (t.dark != dark) { t.dark = dark; if (raw has_mode(t, MODE_THEME)) { drop report_theme(t); } }
+    pass NIL;
+};

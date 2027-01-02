@@ -1,0 +1,7 @@
+# SHA-256, source, folder below ~/.cache/npkterm/assets. tests/assets.py says how the sum is taken and fetches them.
+#
+# The terminal of xterm.js without a screen, which the cells of every sequence are compared with (MIT License)
+07e4970b1674e7ef6cbd57c8c17746eaadcd41aa7df5b33695fd649e6ec4d78a  https://registry.npmjs.org/@xterm/headless/-/headless-6.0.0.tgz  xterm
+
+# The Unicode Character Database 18.0.0: how wide characters are, and where one ends (https://www.unicode.org/license.txt)
+7b3e555514060b92290d154f53655c5eb0fa62b16eb04c03434ff72d1a66a0d8  https://www.unicode.org/Public/18.0.0/ucd/UCD.zip  ucd

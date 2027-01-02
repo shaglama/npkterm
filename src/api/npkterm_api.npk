@@ -1,0 +1,16 @@
+mod:npkterm_api;
+
+// Everything that a program needs to have a terminal in one of its windows, from one place. What belongs to the toolkit comes from npkgui_api.
+pub use "../contracts/term_types.npk".*;
+pub use "../pty/pty_session.npk".{PtySpawnSpec, usual_shell, is_busy, front_folder};
+// A program in a pane: what most need
+pub use "../widget/shell_pane.npk".*;
+pub use "../widget/terminal_view.npk".{TermSettings, TermView, TermUsed, usual_settings, copy_it, events_are_done, forget_view, fit_window, answer_paste};
+pub use "../widget/terminal_pane.npk".{TermPane, new_term_pane, terminal_pane, open_search, open_pane_menu};
+// A terminal without a program behind it: bytes go in, and events and answers come out
+pub use "../term/term_state.npk".{Terminal, new_terminal, event_text, has_mode};
+pub use "../term/terminal.npk".{feed_terminal};
+pub use "../term/strings.npk".{command_begins, command_ends};
+pub use "../term/chosen.npk".{choose_all, choose_nothing, choose_last_output, chosen_text};
+pub use "../term/search.npk".{go_to_match, matches};
+pub use "../term/view.npk".{see_screen, see_prompt, scroll_view};

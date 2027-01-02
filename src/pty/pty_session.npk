@@ -1,0 +1,423 @@
+mod:pty_session;
+
+// A program at the other end of a pseudoterminal: how it is started, what it writes and is sent, how large it thinks its window is, and how it ends. Nothing in here ever waits, but for `pty_close`.
+use "../../../nitpick/lib/nproc.npk".{ProcArgs, args_init, args_push, args_push_cstring, args_free};
+use "../../../npkgui/src/host/host_types.npk".{WaitFile};
+use "../../../npkgui/src/system/os_files.npk".{add_all, answer_of, close_it, own_folder, own_value, path_bytes, same_text};
+use "../contracts/term_types.npk".*;
+use "../term/term_state.npk".{Terminal, tell};
+use "../term/terminal.npk".{feed_terminal};
+
+fixed int64:SYS_READ = 0i64;
+fixed int64:SYS_WRITE = 1i64;
+fixed int64:SYS_OPEN = 2i64;
+fixed int64:SYS_POLL = 7i64;
+fixed int64:SYS_IOCTL = 16i64;
+fixed int64:SYS_ACCESS = 21i64;
+fixed int64:SYS_GETPID = 39i64;
+fixed int64:SYS_FORK = 57i64;
+fixed int64:SYS_EXECVE = 59i64;
+fixed int64:SYS_KILL = 62i64;
+fixed int64:SYS_FCNTL = 72i64;
+fixed int64:SYS_READLINK = 89i64;
+fixed int64:SYS_EXIT_GROUP = 231i64;
+fixed int64:SYS_WAITID = 247i64;
+fixed int64:SYS_DUP3 = 292i64;
+fixed int64:SYS_PIDFD_SEND_SIGNAL = 424i64;
+fixed int64:SYS_PIDFD_OPEN = 434i64;
+fixed int64:OPEN_MASTER = 526594i64;            // O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC
+fixed int64:OPEN_PEER = 524546i64;              // O_RDWR | O_NOCTTY | O_CLOEXEC
+fixed int64:TCGETS = 21505i64;
+fixed int64:TCSETS = 21506i64;
+fixed int64:TIOCGPGRP = 21519i64;
+fixed int64:TIOCSWINSZ = 21524i64;
+fixed int64:TIOCGPTPEER = 21569i64;
+fixed int64:TIOCSPTLCK = 1074025521i64;
+fixed int64:SIGHUP = 1i64;
+fixed int64:SIGKILL = 9i64;
+pub fixed int64:PTY_PATIENCE = 500000000i64;    // ns, from SIGHUP to SIGKILL
+pub fixed int64:MOST_TYPED = 1048576i64;        // bytes of keys and pastes that wait for the program to read
+pub fixed int64:MOST_REPLIES = 65536i64;        // and of answers to what it has asked
+fixed int64:MOST_TEXT = 131071i64;              // of one argument or variable: the kernel's own limit
+fixed int64:MOST_TEXTS = 1048576i64;            // of all of them, with their addresses
+fixed int64:ONE_READ = 65536i64;
+
+pub struct:PtySpawnSpec = {
+    string:program;                             // the path of a file, or "" for the shell of whoever this is
+    List<string>:args;                          // the first one is what the program is called, like -bash; with none of them it is called what its file is
+    List<string>:env;                           // NAME=value, instead of or besides what this program has got; NAME alone takes one away
+    bool:bare;                                  // only `env`, and nothing of this program's own
+    string:folder;                              // "" for the one that this program is in
+    int64:cols; int64:high; int64:cell_width; int64:cell_height;            // pixels of a cell, or 0
+    string:trampoline;                          // the path of npkterm-ptyexec, or "" for the one beside this program
+};
+pub func:usual_shell = PtySpawnSpec(int64:cols, int64:high) never fails {
+    pass PtySpawnSpec{ program: "", args: raw list_init::<string>(0i64), env: raw list_init::<string>(0i64), bare: false, folder: "", cols: cols, high: high, cell_width: 0i64, cell_height: 0i64, trampoline: "" };
+};
+pub struct:PtySession = {
+    int64:master; int64:process; int64:handle;       // files and numbers, or -1. The handle can be read once the process has ended
+    bool:quiet;                                 // nobody can write any more
+    bool:ended; int64:code; int64:signal;       // how, when it has: a code, or the signal that has ended it
+    bool:told;
+    int64:kill_at;                              // when patience ends, or 0
+    List<uint8>:waiting; int64:sent; int64:replies;                 // for the program, how much of it has gone, and how much of it is answers
+    int64:cols; int64:high; int64:wide; int64:tall;                 // as it was told last
+    int64:bytes_read; int64:bytes_sent;
+    List<uint8>:rest;                           // what the program has written behind a frame that somebody has to see first
+};
+pub func:no_pty = PtySession() never fails {
+    pass PtySession{ master: -1i64, process: -1i64, handle: -1i64, quiet: true, ended: true, code: 0i64, signal: 0i64, told: true, kill_at: 0i64, waiting: raw list_init::<uint8>(0i64), sent: 0i64, replies: 0i64, cols: 0i64, high: 0i64, wide: 0i64, tall: 0i64, bytes_read: 0i64, bytes_sent: 0i64, rest: raw list_init::<uint8>(0i64) };
+};
+func:put_short = NIL(uint8[]:b, int64:at, int64:v) never fails { b[at] = (v & 255i64) =>! uint8; b[at + 1i64] = ((v >> 8i64) & 255i64) =>! uint8; pass NIL; };
+func:say_size = NIL(int64:file, int64:cols, int64:high, int64:wide, int64:tall) never fails {
+    uint8[8]:b = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    drop put_short(b[0i64...8i64], 0i64, high);
+    drop put_short(b[0i64...8i64], 2i64, cols);
+    drop put_short(b[0i64...8i64], 4i64, wide);
+    drop put_short(b[0i64...8i64], 6i64, tall);
+    discard(raw answer_of(sys(SYS_IOCTL, file, TIOCSWINSZ, b[0i64...8i64].ptr)));
+    pass NIL;
+};
+func:sizes = int64(int64:cells, int64:each) never fails { int64:n = cells * (is (each < 0i64) : 0i64 : each); pass (is (n > 65535i64) : 0i64 : n); };
+// The program hears of it, when it is another one. A host says it once a frame and no more often
+pub func:pty_resize = NIL(PtySession->:s, int64:cols, int64:high, int64:cell_width, int64:cell_height) never fails {
+    int64:wide = raw sizes(cols, cell_width);
+    int64:tall = raw sizes(high, cell_height);
+    if ((s.master < 0i64) || ((s.cols == cols) && (s.high == high) && (s.wide == wide) && (s.tall == tall))) { pass NIL; }
+    s.cols = cols;
+    s.high = high;
+    s.wide = wide;
+    s.tall = tall;
+    drop say_size(s.master, cols, high, wide, tall);
+    pass NIL;
+};
+
+// --- Starting
+func:name_length = int64(fixed uint8[]:t) never fails { int64:i = 0i64; while (i < t.len) decreases (t.len - i) { if (t[i] == 61u8) { break; } i = i + 1i64; } pass i; };
+func:says_name = bool(List<string>->:l, fixed uint8[]:name) never fails {
+    int64:i = 0i64;
+    while (i < l.count) decreases (l.count - i) {
+        fixed uint8[]:t = string_bytes((<-l)[i]);
+        if (raw same_text(t[0i64...(raw name_length(t))], name)) { pass true; }
+        i = i + 1i64;
+    }
+    pass false;
+};
+// What the program is told about the world: what this one was told, without what is only true for its own terminal
+func:surroundings = NIL(PtySpawnSpec->:w, ProcArgs->:out) {
+    List<string>:ours = raw list_init::<string>(8i64);
+    drop list_push(@ours, "TERM=xterm-256color");
+    drop list_push(@ours, "COLORTERM=truecolor");
+    drop list_push(@ours, "TERM_PROGRAM=npkterm");
+    drop list_push(@ours, "TERM_PROGRAM_VERSION=0.1.0");
+    // These would say something wrong
+    drop list_push(@ours, "TERMCAP");
+    drop list_push(@ours, "COLUMNS");
+    drop list_push(@ours, "LINES");
+    drop list_push(@ours, "WINDOWID");
+    if (!w.bare) {
+        cstring[]:all = environ();
+        int64:i = 0i64;
+        while (i < all.len) decreases (all.len - i) {
+            string:one = string_concat(string_from_bytes(all[i].ptr, all[i].len), "");
+            fixed uint8[]:t = string_bytes(one);
+            fixed uint8[]:name = t[0i64...(raw name_length(t))];
+            if (!(raw says_name(@ours, name)) && !(raw says_name(@w.env, name))) { relay args_push_cstring(out, all[i]); }
+            i = i + 1i64;
+        }
+    }
+    int64:k = 0i64;
+    while (k < ours.count) decreases (ours.count - k) {
+        fixed uint8[]:t = string_bytes(ours[k]);
+        int64:n = raw name_length(t);
+        if ((n < t.len) && !(raw says_name(@w.env, t[0i64...n]))) { relay args_push(out, string_concat(ours[k], "")); }
+        k = k + 1i64;
+    }
+    k = 0i64;
+    while (k < w.env.count) decreases (w.env.count - k) {
+        fixed uint8[]:t = string_bytes(w.env[k]);
+        if ((raw name_length(t)) < t.len) { relay args_push(out, string_concat(w.env[k], "")); }
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+// How much the kernel has to carry over, or too much
+func:weight = int64(List<string>->:l) never fails {
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i < l.count) decreases (l.count - i) { int64:b = (string_bytes((<-l)[i])).len; n = n + b + 9i64; if (b > MOST_TEXT) { n = n + MOST_TEXTS; } i = i + 1i64; }
+    pass n;
+};
+func:can_run = bool(string:path) never fails { buffer:p = raw path_bytes(string_bytes(path)); pass (raw answer_of(sys(SYS_ACCESS, p[0i64...p.len].ptr, 1i64))) >= 0i64; };
+// The same file with a number that isn't one of input, output and errors, which the copy gives away
+func:above_usual = int64(int64:file) never fails {
+    if ((file < 0i64) || (file >= 4i64)) { pass file; }
+    int64:f = raw answer_of(sys(SYS_FCNTL, file, 1030i64, 4i64));
+    drop close_it(file);
+    pass f;
+};
+// A copy of this process that becomes `path`, with `tty` as its input and output; its number, or -1.
+// `clone_exec` isn't used here, because it takes from what it starts, for good, the right to become somebody else, and sudo and su have to work in a terminal. What is true for it is true here: this process may have other threads, and one of
+// them may hold a lock that nobody in the copy would ever open. So the copy does nothing but these calls: it allocates nothing, looks at no list and computes nothing that could fail.
+func:fork_into = int64(wild int8->:path, wild int8->:argv, wild int8->:envp, int64:tty) never fails {
+    int64:n = raw answer_of(sys(SYS_FORK));
+    if (n != 0i64) { pass n; }
+    discard(raw answer_of(sys(SYS_DUP3, tty, 0i64, 0i64)));
+    discard(raw answer_of(sys(SYS_DUP3, tty, 1i64, 0i64)));
+    discard(raw answer_of(sys(SYS_DUP3, tty, 2i64, 0i64)));
+    discard(raw answer_of(sys(SYS_EXECVE, path, argv, envp)));
+    discard(raw answer_of(sys(SYS_EXIT_GROUP, 127i64)));
+    pass -1i64;
+};
+func:file_name = string(string:path) never fails {
+    fixed uint8[]:t = string_bytes(path);
+    int64:i = t.len;
+    while (i > 0i64) decreases i { if (t[i - 1i64] == 47u8) { break; } i = i - 1i64; }
+    fixed uint8[]:n = t[i...t.len];
+    pass string_concat(string_from_bytes(n.ptr, n.len), "");
+};
+pub func:pty_spawn = PtySession(PtySpawnSpec->:w) {
+    string:trampoline = string_concat(w.trampoline, "");
+    if ((string_bytes(trampoline)).len == 0i64) { string:here = raw own_folder(); trampoline = string_concat(here, "/npkterm-ptyexec"); }
+    if (!(raw can_run(trampoline))) { fail ETrmNoTrampoline; }
+    string:program = string_concat(w.program, "");
+    if ((string_bytes(program)).len == 0i64) { program = raw own_value("SHELL"); }
+    if ((string_bytes(program)).len == 0i64) { program = "/bin/sh"; }
+    if ((raw weight(@w.args)) + (raw weight(@w.env)) > MOST_TEXTS) { fail ETrmTooLong; }
+
+    ProcArgs:words = raw args_init();
+    defer { drop args_free(@words); }
+    ProcArgs:around = raw args_init();
+    defer { drop args_free(@around); }
+    relay args_push(@words, "npkterm-ptyexec");
+    relay args_push(@words, "1");
+    relay args_push(@words, string_concat(w.folder, ""));
+    relay args_push(@words, string_concat(program, ""));
+    if (w.args.count == 0i64) { relay args_push(@words, raw file_name(program)); }
+    int64:i = 0i64;
+    while (i < w.args.count) decreases (w.args.count - i) { relay args_push(@words, string_concat(w.args[i], "")); i = i + 1i64; }
+    relay surroundings(w, @around);
+
+    // The two ends. The program's is asked from ours, so that no name of a file is in between
+    buffer:name = raw path_bytes(string_bytes("/dev/ptmx"));
+    int64:master = raw above_usual(raw answer_of(sys(SYS_OPEN, name[0i64...name.len].ptr, OPEN_MASTER, 0i64)));
+    if (master < 0i64) { fail ETrmTty; }
+    uint8[36]:b = [];
+    int64:k = 0i64;
+    while (k < 36i64) decreases (36i64 - k) { b[k] = 0u8; k = k + 1i64; }
+    discard(raw answer_of(sys(SYS_IOCTL, master, TIOCSPTLCK, b[0i64...4i64].ptr)));
+    int64:peer = raw above_usual(raw answer_of(sys(SYS_IOCTL, master, TIOCGPTPEER, OPEN_PEER)));
+    if (peer < 0i64) { drop close_it(master); fail ETrmTty; }
+    // Backspace takes a whole character when the kernel edits the line
+    if ((raw answer_of(sys(SYS_IOCTL, peer, TCGETS, b[0i64...36i64].ptr))) >= 0i64) { b[1i64] = b[1i64] | 64u8; discard(raw answer_of(sys(SYS_IOCTL, peer, TCSETS, b[0i64...36i64].ptr))); }
+    PtySession:s = raw no_pty();
+    s.master = master;
+    drop pty_resize(@s, w.cols, w.high, w.cell_width, w.cell_height);
+
+    fixed uint8[]:place = string_bytes(trampoline);
+    wild int8->:path = calloc(1i64, place.len + 1i64);
+    defer { dalloc(path); }
+    k = 0i64;
+    while (k < place.len) decreases (place.len - k) { path[k] = place[k] =>! int8; k = k + 1i64; }
+    s.process = raw fork_into(path, words.ptrs, around.ptrs, peer);
+    drop close_it(peer);
+    if (s.process < 0i64) { drop close_it(master); fail ETrmSpawn; }
+    // Its number stays its own until somebody has asked how it has ended, and nobody else does
+    s.handle = raw answer_of(sys(SYS_PIDFD_OPEN, s.process, 0i64));
+    if (s.handle < 0i64) {
+        drop close_it(master);
+        discard(raw answer_of(sys(SYS_KILL, s.process, SIGKILL)));
+        discard(raw answer_of(sys(SYS_WAITID, 1i64, s.process, 0i64, 4i64, 0i64)));
+        fail ETrmSpawn;
+    }
+    s.quiet = false;
+    s.ended = false;
+    s.told = false;
+    pass move(s);
+};
+
+// --- What goes to the program
+// As much as it takes now
+pub func:pty_push = NIL(PtySession->:s) never fails {
+    while (s.sent < s.waiting.count) decreases (s.waiting.count - s.sent) {
+        if (s.master < 0i64) { break; }
+        int64:n = raw answer_of(sys(SYS_WRITE, s.master, s.waiting[s.sent...s.waiting.count].ptr, s.waiting.count - s.sent));
+        if (n <= 0i64) { break; }
+        s.sent = s.sent + n;
+        s.bytes_sent = s.bytes_sent + n;
+    }
+    if (s.sent == s.waiting.count) { drop list_clear(@s.waiting); s.sent = 0i64; s.replies = 0i64; }
+    else if (s.sent > MOST_TYPED) {
+        // What has gone makes room
+        int64:left = s.waiting.count - s.sent;
+        int64:i = 0i64;
+        while (i < left) decreases (left - i) { s.waiting[i] = s.waiting[s.sent + i]; i = i + 1i64; }
+        drop list_truncate(@s.waiting, left);
+        s.sent = 0i64;
+    }
+    pass NIL;
+};
+// Keys and pastes: all of it, or, when the program doesn't read and too much is waiting, nothing
+pub func:pty_write = bool(PtySession->:s, fixed uint8[]:bytes) never fails {
+    if ((s.master < 0i64) || ((s.waiting.count - s.sent) + bytes.len > MOST_TYPED + MOST_REPLIES)) { pass false; }
+    drop add_all(@s.waiting, bytes);
+    drop pty_push(s);
+    pass true;
+};
+// Answers of the terminal. A program that asks and asks and never reads gets no more of them
+pub func:pty_write_reply = bool(PtySession->:s, fixed uint8[]:bytes) never fails {
+    if ((s.master < 0i64) || (s.replies + bytes.len > MOST_REPLIES)) { pass false; }
+    s.replies = s.replies + bytes.len;
+    drop add_all(@s.waiting, bytes);
+    drop pty_push(s);
+    pass true;
+};
+
+// --- What comes from it
+// Where the first ESC [ ? 2026 l ends, or -1: the program has drawn everything that belongs together
+func:end_of_frame = int64(fixed uint8[]:b) never fails {
+    fixed uint8[]:mark = string_bytes("\x1b[?2026l");
+    int64:i = 0i64;
+    while (i + mark.len <= b.len) decreases (b.len - i) {
+        if (b[i] != 27u8) { i = i +% 1i64; continue; }
+        int64:k = 1i64;
+        while (k < mark.len) decreases (mark.len - k) { if (b[i + k] != mark[k]) { break; } k = k + 1i64; }
+        if (k == mark.len) { pass i + k; }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+// Where somebody waits for a frame it isn't fed beyond the end of one. How many bytes it were
+func:feed_some = int64(Terminal->:t, fixed uint8[]:b) never fails {
+    int64:n = b.len;
+    if (t.wants_frame) { int64:stop = raw end_of_frame(b); if (stop >= 0i64) { n = stop; t.wants_frame = false; } }
+    drop feed_terminal(t, b[0i64...n]);
+    pass n;
+};
+func:keep_rest = NIL(PtySession->:s, fixed uint8[]:b) never fails {
+    List<uint8>:left = raw list_init::<uint8>(b.len + 1i64);
+    drop add_all(@left, b);
+    s.rest = move(left);
+    pass NIL;
+};
+// Something is there already, and whoever waits for files doesn't see it
+pub func:has_rest = bool(PtySession->:s) never fails { pass s.rest.count > 0i64; };
+// Into the terminal, until nothing is there, until `until` on the clock of `mono_now`, or `most` bytes, or until a frame is there that somebody waits for. How many it were. What the terminal answers goes back
+pub func:pty_drain = int64(PtySession->:s, Terminal->:t, int64:until, int64:most) never fails {
+    int64:n = 0i64;
+    if (s.rest.count > 0i64) {
+        n = raw feed_some(t, s.rest[0i64...s.rest.count]);
+        int64:left = s.rest.count - n;
+        int64:i = 0i64;
+        while (i < left) decreases (left - i) { s.rest[i] = s.rest[n + i]; i = i + 1i64; }
+        drop list_truncate(@s.rest, left);
+        drop answer_back(s, t);
+        if (left > 0i64) { pass n; }
+    }
+    if (s.quiet) { pass n; }
+    buffer:b = buffer_new(ONE_READ);
+    while ((n < most) && (mono_now() < until)) unbounded {
+        Result<int64>:r = sys(SYS_READ, s.master, b[0i64...ONE_READ].ptr, ONE_READ);
+        if (r.is_error) { if (r.err != WouldBlock) { s.quiet = true; } break; }                     // EIO: nobody has the other end any more
+        int64:got = r.value;
+        if (got <= 0i64) { s.quiet = true; break; }
+        s.bytes_read = s.bytes_read + got;
+        int64:fed = raw feed_some(t, b[0i64...got]);
+        n = n + fed;
+        drop answer_back(s, t);
+        if (fed < got) { drop keep_rest(s, b[fed...got]); break; }
+    }
+    pass n;
+};
+func:answer_back = NIL(PtySession->:s, Terminal->:t) never fails { if (t.answers.count > 0i64) { discard(raw pty_write_reply(s, t.answers[0i64...t.answers.count])); drop list_clear(@t.answers); } pass NIL; };
+func:is_over = bool(int64:handle, int64:ms) never fails {
+    uint8[8]:b = [0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8];
+    int64:k = 0i64;
+    while (k < 4i64) decreases (4i64 - k) { b[k] = ((handle >> (8i64 * k)) & 255i64) =>! uint8; k = k + 1i64; }
+    pass (raw answer_of(sys(SYS_POLL, b[0i64...8i64].ptr, 1i64, ms))) > 0i64;
+};
+func:send_signal = NIL(PtySession->:s, int64:signal) never fails { if (!s.ended) { discard(raw answer_of(sys(SYS_PIDFD_SEND_SIGNAL, s.handle, signal, 0i64, 0i64))); } pass NIL; };
+// It has ended: how, and everything of it goes
+func:bury = NIL(PtySession->:s) never fails {
+    uint8[128]:i = [];
+    int64:k = 0i64;
+    while (k < 128i64) decreases (128i64 - k) { i[k] = 0u8; k = k + 1i64; }
+    discard(raw answer_of(sys(SYS_WAITID, 3i64, s.handle, i[0i64...128i64].ptr, 4i64, 0i64)));
+    int64:status = (i[24i64] => int64) | ((i[25i64] => int64) << 8i64);
+    if (i[8i64] == 1u8) { s.code = status; } else { s.signal = status; s.code = 128i64 + status; }
+    s.ended = true;
+    drop close_it(s.handle);
+    s.handle = -1i64;
+    s.kill_at = 0i64;
+    pass NIL;
+};
+// Whether it has ended, and at `now` what it is time for. The terminal hears of the end once, and after everything that the program has written
+pub func:pty_tend = NIL(PtySession->:s, Terminal->:t, int64:now) never fails {
+    if (!s.ended) { if (raw is_over(s.handle, 0i64)) { drop bury(s); } }
+    if (!s.ended && (s.kill_at != 0i64) && (now >= s.kill_at)) { drop send_signal(s, SIGKILL); s.kill_at = now + PTY_PATIENCE; }
+    if (s.ended && !s.told) {
+        // Something that runs on in the background can keep the other end open, and then there is nothing to read
+        if (!s.quiet || (s.rest.count > 0i64)) { if ((raw pty_drain(s, t, now + 4000000i64, 1048576i64)) > 0i64) { pass NIL; } }
+        s.told = true;
+        drop tell(t, TermEventKind.Ended, string_bytes(""), s.code, s.signal);
+    }
+    pass NIL;
+};
+// What to wait for
+pub func:pty_files = NIL(PtySession->:s, List<WaitFile>->:out) never fails {
+    if ((s.master >= 0i64) && (!s.quiet || (s.sent < s.waiting.count))) { drop list_push(out, WaitFile{ file: s.master, reads: !s.quiet, writes: s.sent < s.waiting.count }); }
+    if (!s.ended) { drop list_push(out, WaitFile{ file: s.handle, reads: true, writes: false }); }
+    pass NIL;
+};
+
+// --- What runs in it
+func:four = int64(fixed uint8[]:b) never fails { pass (b[0i64] => int64) | ((b[1i64] => int64) << 8i64) | ((b[2i64] => int64) << 16i64) | ((b[3i64] => int64) << 24i64); };
+// The group of processes that gets the keys now, or -1
+pub func:front_process = int64(PtySession->:s) never fails {
+    uint8[4]:b = [0u8, 0u8, 0u8, 0u8];
+    if ((s.master < 0i64) || ((raw answer_of(sys(SYS_IOCTL, s.master, TIOCGPGRP, b[0i64...4i64].ptr))) < 0i64)) { pass -1i64; }
+    int64:n = raw four(b[0i64...4i64]);
+    pass is (n > 0i64) : n : -1i64;
+};
+// Whether something runs in the shell, which would be lost
+pub func:is_busy = bool(PtySession->:s) never fails { if (s.ended) { pass false; } int64:f = raw front_process(s); pass (f > 0i64) && (f != s.process); };
+// The folder of a process, or "" when it has just ended, or belongs to somebody else
+func:folder_of = string(int64:f) never fails {
+    if (f <= 0i64) { pass ""; }
+    string:link = `/proc/&{f}/cwd`;
+    buffer:p = raw path_bytes(string_bytes(link));
+    buffer:b = buffer_new(4096i64);
+    int64:n = raw answer_of(sys(SYS_READLINK, p[0i64...p.len].ptr, b[0i64...4096i64].ptr, 4096i64));
+    if ((n <= 0i64) || (n >= 4096i64)) { pass ""; }
+    fixed uint8[]:v = b[0i64...n];
+    pass string_concat(string_from_bytes(v.ptr, v.len), "");
+};
+// Where another terminal begins: in the folder of what runs in front, or else, as with sudo, in that of the shell behind it. "" when nobody says
+pub func:front_folder = string(PtySession->:s) never fails {
+    if (s.ended) { pass ""; }
+    string:front = raw folder_of(raw front_process(s));
+    if (string_bytes(front).len > 0i64) { pass move(front); }
+    pass (raw folder_of(s.process));
+};
+
+// --- The end
+// Nobody looks at it any more. Who still has to go is told so, and `pty_tend` sees to it that it does
+pub func:pty_leave = NIL(PtySession->:s, int64:now) never fails {
+    drop close_it(s.master);
+    s.master = -1i64;
+    s.quiet = true;
+    s.told = true;
+    drop list_clear(@s.waiting);
+    s.sent = 0i64;
+    s.replies = 0i64;
+    if (!s.ended && (s.kill_at == 0i64)) { drop send_signal(s, SIGHUP); s.kill_at = now + PTY_PATIENCE; }
+    pass NIL;
+};
+// The same, and waits for it: half a second at most
+pub func:pty_close = NIL(PtySession->:s) never fails {
+    drop pty_leave(s, mono_now());
+    if (s.ended) { pass NIL; }
+    if (!(raw is_over(s.handle, PTY_PATIENCE / 1000000i64))) { drop send_signal(s, SIGKILL); discard(raw is_over(s.handle, -1i64)); }
+    drop bury(s);
+    pass NIL;
+};

@@ -1,0 +1,102 @@
+mod:trm24_proofs;
+
+// What NIKOS proves, for any bytes that a program may send: that no memory outside of what there is is read or written, that nothing is divided by zero, and that no number wraps around where it mustn't.
+use "../src/contracts/term_types.npk".*;
+use "../src/parser/paste.npk".*;
+use "../src/parser/vt_parser.npk".*;
+use "../src/protocols/base64.npk".*;
+use "../src/protocols/term_pictures.npk".{PictureKeys};
+use "../src/term/graphics.npk".{read_keys};
+use "../src/term/page.npk".{fill, is_filler, is_paper, length_of_row};
+use "../src/term/strings.npk".{parse_color};
+use "../src/term/width_table.npk".{cells_of};
+use "./veil.npk".*;
+
+// Stands for list_push while NIKOS looks: how a list grows is the standard library's own matter, and NIKOS can't follow it from one size to the next. So what is proven is what comes before a byte is kept
+pub func:push_model = NIL(List<uint8>->:_~l, uint8:_~v) never fails { pass NIL; };
+// Somebody who listens, and looks at everything that is said
+struct:Ear = { int64:sum; };
+func:look_over = NIL(Ear->:e, fixed uint8[]:b) never fails { int64:i = 0i64; while (i < b.len) decreases (b.len - i) { e.sum = e.sum ^ (b[i] => int64); i = i + 1i64; } pass NIL; };
+func:look_into = NIL(Ear->:e, VtSequence->:q) never fails {
+    int64:i = raw veil_int(0i64, 0i64, 40i64);
+    e.sum = e.sum ^ (raw param(q, i, 7i64)) ^ (raw times(q, i - 3i64));
+    if (raw is_part(q, i)) { e.sum = e.sum ^ 1i64; }
+    pass NIL;
+};
+impl:Ear:VtSink = {
+    func:ascii = NIL(Ear->:self, fixed uint8[]:run) never fails { drop look_over(self, run); pass NIL; };
+    func:scalar = NIL(Ear->:self, uint32:c) never fails { self.sum = self.sum ^ (c => int64); pass NIL; };
+    func:control = NIL(Ear->:self, uint8:c) never fails { self.sum = self.sum ^ (c => int64); pass NIL; };
+    func:escape = NIL(Ear->:self, VtSequence->:q) never fails { self.sum = self.sum ^ (q.last => int64); pass NIL; };
+    func:csi = NIL(Ear->:self, VtSequence->:q) never fails { drop look_into(self, q); pass NIL; };
+    func:osc = NIL(Ear->:self, fixed uint8[]:text, bool:bell) never fails { if (bell) { self.sum = self.sum ^ text.len; } pass NIL; };
+    func:dcs = NIL(Ear->:self, VtSequence->:q, fixed uint8[]:text) never fails { self.sum = self.sum ^ text.len; pass NIL; };
+    func:apc = NIL(Ear->:self, fixed uint8[]:text) never fails { self.sum = self.sum ^ text.len; pass NIL; };
+};
+// Any bytes, in two parts that are cut anywhere: what is open at the end of the first goes on in the second
+pub func:proof_parser = int32() never fails {
+    uint8[40]:b = [];
+    drop veil_bytes(b[0i64...40i64]);
+    VtParser:p = raw vt_parser();
+    Ear:e = Ear{ sum: 0i64 };
+    int64:cut = raw veil_int(0i64, 0i64, 40i64);
+    drop vt_feed(@p, @e, b[0i64...cut]);
+    drop vt_feed(@p, @e, b[cut...40i64]);
+    List<uint8>:kept = raw list_init::<uint8>(1i64);
+    drop push_model(@kept, 1u8);
+    if (e.sum == 77i64) { pass 1i32; }
+    pass 0i32;
+};
+pub func:proof_base64 = int32() never fails {
+    uint8[24]:b = [];
+    drop veil_bytes(b[0i64...24i64]);
+    int64:n = raw veil_int(0i64, 0i64, 24i64);
+    List<uint8>:out = raw list_init::<uint8>(64i64);
+    bool:good = raw from_base64(@out, b[0i64...n]);
+    List<uint8>:back = raw list_init::<uint8>(64i64);
+    drop put_base64(@back, b[0i64...n]);
+    if (good && (back.count == 77i64)) { pass 1i32; }
+    pass 0i32;
+};
+pub func:proof_paste = int32() never fails {
+    uint8[24]:b = [];
+    drop veil_bytes(b[0i64...24i64]);
+    int64:n = raw veil_int(0i64, 0i64, 24i64);
+    List<uint8>:out = raw list_init::<uint8>(64i64);
+    drop clean_text(@out, b[0i64...n], is ((raw veil_any(0i64)) == 1i64) : CleanFor.Shell : (is ((raw veil_any(0i64)) == 1i64) : CleanFor.OneLine : CleanFor.Clipboard), raw veil_int(9i64, 0i64, 24i64));
+    bool:more = raw has_more_lines(b[0i64...n]);
+    if (more && (out.count == 77i64)) { pass 1i32; }
+    pass 0i32;
+};
+pub func:proof_commands = int32() never fails {
+    uint8[32]:b = [];
+    drop veil_bytes(b[0i64...32i64]);
+    int64:n = raw veil_int(0i64, 0i64, 32i64);
+    PictureKeys:k = raw read_keys(b[0i64...n]);
+    int64:c = raw parse_color(b[0i64...n]);
+    if (k.good && (c == 77i64)) { pass 1i32; }
+    pass 0i32;
+};
+pub func:proof_width = int32() never fails {
+    uint8:w = raw cells_of((raw veil_any(65i64)) =>! uint32);
+    if (w == 77u8) { pass 1i32; }
+    pass 0i32;
+};
+func:any_cell = TermCell() never fails { pass TermCell{ text: (raw veil_any(32i64)) =>! uint32, ink: (raw veil_any(0i64)) =>! uint32, paper: (raw veil_any(0i64)) =>! uint32, look: (raw veil_any(0i64)) =>! uint16, extra: (raw veil_any(0i64)) =>! uint16 }; };
+pub func:proof_cells = int32() never fails {
+    TermCell[24]:row = [];
+    int64:n = raw veil_int(24i64, 1i64, 24i64);
+    drop fill(row[0i64...24i64], raw any_cell());
+    int64:at = raw veil_int(0i64, 0i64, 23i64);
+    row[at] = raw any_cell();
+    int64:long = raw length_of_row(row[0i64...n], raw veil_any(0i64));
+    bool:paper = raw is_paper(row[0i64...n]);
+    bool:free = raw is_filler(row[0i64...24i64], at);
+    if (paper && free && (long == 77i64)) { pass 1i32; }
+    pass 0i32;
+};
+pub func:main = int32(cstring[]:_~argv) {
+    int32:n = (raw proof_parser()) + (raw proof_base64()) + (raw proof_paste()) + (raw proof_commands()) + (raw proof_width()) + (raw proof_cells());
+    exit n;
+};
+func:failsafe = int32(Error:e) { pick (e) { (OutOfBounds, IntOverflow, DivByZero, DivOverflow, ShiftRange, LimitViolated, DecreasesViolated, HeapOom, HeapBadRequest, StackExhausted, MachineFault, Unreachable, WildLeak) { exit 90i32; }, (*) { exit 99i32; } } };

@@ -1,0 +1,109 @@
+# The words of npkterm in ja. What the toolkit has already isn't here
+msgid ""
+msgstr ""
+"Project-Id-Version: npkterm\n"
+"Language: ja\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "It has ended with the code"
+msgstr "終了コード"
+
+msgid "Terminals"
+msgstr "端末"
+
+msgid "the bell has rung"
+msgstr "ベルが鳴りました"
+
+msgid "Close this terminal"
+msgstr "この端末を閉じる"
+
+msgid "New terminal"
+msgstr "新しい端末"
+
+msgid "Close this window?"
+msgstr "このウィンドウを閉じますか?"
+
+msgid "Close this terminal?"
+msgstr "この端末を閉じますか?"
+
+msgid "Something still runs in it, and will be ended."
+msgstr "まだ実行中のプログラムがあり、終了されます。"
+
+msgid "Preferences"
+msgstr "設定"
+
+msgid "Font"
+msgstr "フォント"
+
+msgid "Size"
+msgstr "サイズ"
+
+msgid "Height of a line"
+msgstr "行の高さ"
+
+msgid "Colours of the window"
+msgstr "ウィンドウの色を使う"
+
+msgid "Bold text is brighter"
+msgstr "太字を明るくする"
+
+msgid "Copy what is selected at once"
+msgstr "選択したらすぐにコピーする"
+
+msgid "Ask before several lines are pasted"
+msgstr "複数行を貼り付ける前に確認する"
+
+msgid "Done"
+msgstr "完了"
+
+msgid "The preferences can't be written."
+msgstr "設定を保存できません。"
+
+msgid "Terminal"
+msgstr "端末"
+
+msgid "New window"
+msgstr "新しいウィンドウ"
+
+msgid "The program npkterm-ptyexec isn't beside this one."
+msgstr "npkterm-ptyexec がこのプログラムと同じ場所にありません。"
+
+msgid "The system gives no pseudoterminal."
+msgstr "システムが擬似端末を提供しません。"
+
+msgid "Its arguments and variables are longer than the system allows."
+msgstr "引数と環境変数がシステムの上限を超えています。"
+
+msgid "It isn't there, or it can't be run."
+msgstr "存在しないか、実行できません。"
+
+msgid "The program can't be started."
+msgstr "プログラムを開始できません。"
+
+msgid "Searching"
+msgstr "検索中"
+
+msgid "Open link"
+msgstr "リンクを開く"
+
+msgid "Copy link address"
+msgstr "リンクのアドレスをコピー"
+
+msgid "Go to this place"
+msgstr "この場所へ移動"
+
+msgid "Copy the last output"
+msgstr "最後の出力をコピー"
+
+msgid "Forget what is out of sight"
+msgstr "画面外の内容を消去"
+
+msgid "Paste several lines?"
+msgstr "複数行を貼り付けますか?"
+
+msgid "The program may run each line as soon as it gets it. There is %d line:"
+msgid_plural "The program may run each line as soon as it gets it. There are %d lines:"
+msgstr[0] "プログラムは受け取った行をすぐに実行することがあります。%d 行あります:"

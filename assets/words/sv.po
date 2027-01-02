@@ -1,0 +1,110 @@
+# The words of npkterm in sv. What the toolkit has already isn't here
+msgid ""
+msgstr ""
+"Project-Id-Version: npkterm\n"
+"Language: sv\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "It has ended with the code"
+msgstr "Avslutades med koden"
+
+msgid "Terminals"
+msgstr "Terminaler"
+
+msgid "the bell has rung"
+msgstr "klockan har ringt"
+
+msgid "Close this terminal"
+msgstr "Stäng den här terminalen"
+
+msgid "New terminal"
+msgstr "Ny terminal"
+
+msgid "Close this window?"
+msgstr "Stänga det här fönstret?"
+
+msgid "Close this terminal?"
+msgstr "Stänga den här terminalen?"
+
+msgid "Something still runs in it, and will be ended."
+msgstr "Något körs fortfarande i den och kommer att avslutas."
+
+msgid "Preferences"
+msgstr "Inställningar"
+
+msgid "Font"
+msgstr "Typsnitt"
+
+msgid "Size"
+msgstr "Storlek"
+
+msgid "Height of a line"
+msgstr "Radhöjd"
+
+msgid "Colours of the window"
+msgstr "Fönstrets färger"
+
+msgid "Bold text is brighter"
+msgstr "Fet text är ljusare"
+
+msgid "Copy what is selected at once"
+msgstr "Kopiera det markerade direkt"
+
+msgid "Ask before several lines are pasted"
+msgstr "Fråga innan flera rader klistras in"
+
+msgid "Done"
+msgstr "Klar"
+
+msgid "The preferences can't be written."
+msgstr "Inställningarna kan inte sparas."
+
+msgid "Terminal"
+msgstr "Terminal"
+
+msgid "New window"
+msgstr "Nytt fönster"
+
+msgid "The program npkterm-ptyexec isn't beside this one."
+msgstr "Programmet npkterm-ptyexec finns inte bredvid det här."
+
+msgid "The system gives no pseudoterminal."
+msgstr "Systemet ger ingen pseudoterminal."
+
+msgid "Its arguments and variables are longer than the system allows."
+msgstr "Argumenten och variablerna är längre än systemet tillåter."
+
+msgid "It isn't there, or it can't be run."
+msgstr "Det finns inte eller kan inte köras."
+
+msgid "The program can't be started."
+msgstr "Programmet kan inte startas."
+
+msgid "Searching"
+msgstr "Söker"
+
+msgid "Open link"
+msgstr "Öppna länk"
+
+msgid "Copy link address"
+msgstr "Kopiera länkens adress"
+
+msgid "Go to this place"
+msgstr "Gå till den här platsen"
+
+msgid "Copy the last output"
+msgstr "Kopiera den senaste utdatan"
+
+msgid "Forget what is out of sight"
+msgstr "Glöm det som inte längre syns"
+
+msgid "Paste several lines?"
+msgstr "Klistra in flera rader?"
+
+msgid "The program may run each line as soon as it gets it. There is %d line:"
+msgid_plural "The program may run each line as soon as it gets it. There are %d lines:"
+msgstr[0] "Programmet kan köra varje rad så snart det får den. Det är %d rad:"
+msgstr[1] "Programmet kan köra varje rad så snart det får den. Det är %d rader:"

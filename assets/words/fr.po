@@ -1,0 +1,110 @@
+# The words of npkterm in fr. What the toolkit has already isn't here
+msgid ""
+msgstr ""
+"Project-Id-Version: npkterm\n"
+"Language: fr\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n > 1);\n"
+
+msgid "It has ended with the code"
+msgstr "Terminé avec le code"
+
+msgid "Terminals"
+msgstr "Terminaux"
+
+msgid "the bell has rung"
+msgstr "la cloche a sonné"
+
+msgid "Close this terminal"
+msgstr "Fermer ce terminal"
+
+msgid "New terminal"
+msgstr "Nouveau terminal"
+
+msgid "Close this window?"
+msgstr "Fermer cette fenêtre ?"
+
+msgid "Close this terminal?"
+msgstr "Fermer ce terminal ?"
+
+msgid "Something still runs in it, and will be ended."
+msgstr "Quelque chose s'y exécute encore et sera arrêté."
+
+msgid "Preferences"
+msgstr "Préférences"
+
+msgid "Font"
+msgstr "Police"
+
+msgid "Size"
+msgstr "Taille"
+
+msgid "Height of a line"
+msgstr "Hauteur de ligne"
+
+msgid "Colours of the window"
+msgstr "Couleurs de la fenêtre"
+
+msgid "Bold text is brighter"
+msgstr "Le texte en gras est plus clair"
+
+msgid "Copy what is selected at once"
+msgstr "Copier aussitôt ce qui est sélectionné"
+
+msgid "Ask before several lines are pasted"
+msgstr "Demander avant de coller plusieurs lignes"
+
+msgid "Done"
+msgstr "Terminé"
+
+msgid "The preferences can't be written."
+msgstr "Les préférences ne peuvent pas être enregistrées."
+
+msgid "Terminal"
+msgstr "Terminal"
+
+msgid "New window"
+msgstr "Nouvelle fenêtre"
+
+msgid "The program npkterm-ptyexec isn't beside this one."
+msgstr "Le programme npkterm-ptyexec n'est pas à côté de celui-ci."
+
+msgid "The system gives no pseudoterminal."
+msgstr "Le système ne fournit pas de pseudo-terminal."
+
+msgid "Its arguments and variables are longer than the system allows."
+msgstr "Ses arguments et ses variables sont plus longs que le système ne le permet."
+
+msgid "It isn't there, or it can't be run."
+msgstr "Il n'existe pas ou ne peut pas être exécuté."
+
+msgid "The program can't be started."
+msgstr "Le programme ne peut pas être lancé."
+
+msgid "Searching"
+msgstr "Recherche en cours"
+
+msgid "Open link"
+msgstr "Ouvrir le lien"
+
+msgid "Copy link address"
+msgstr "Copier l'adresse du lien"
+
+msgid "Go to this place"
+msgstr "Aller à cet endroit"
+
+msgid "Copy the last output"
+msgstr "Copier la dernière sortie"
+
+msgid "Forget what is out of sight"
+msgstr "Oublier ce qui n'est plus visible"
+
+msgid "Paste several lines?"
+msgstr "Coller plusieurs lignes ?"
+
+msgid "The program may run each line as soon as it gets it. There is %d line:"
+msgid_plural "The program may run each line as soon as it gets it. There are %d lines:"
+msgstr[0] "Le programme peut exécuter chaque ligne dès qu'il la reçoit. Il y a %d ligne :"
+msgstr[1] "Le programme peut exécuter chaque ligne dès qu'il la reçoit. Il y a %d lignes :"

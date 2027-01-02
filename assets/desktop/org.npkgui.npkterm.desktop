@@ -1,0 +1,32 @@
+[Desktop Entry]
+Type=Application
+Name=npkterm
+GenericName=Terminal
+GenericName[de]=Terminal
+GenericName[es]=Terminal
+GenericName[fr]=Terminal
+GenericName[it]=Terminale
+GenericName[ja]=端末
+GenericName[nl]=Terminal
+GenericName[pl]=Terminal
+GenericName[pt]=Terminal
+GenericName[ru]=Терминал
+GenericName[sv]=Terminal
+GenericName[zh_CN]=终端
+Comment=A terminal for shells and programs
+Exec=npkterm
+TryExec=npkterm
+Icon=org.npkgui.npkterm
+Terminal=false
+StartupNotify=true
+StartupWMClass=org.npkgui.npkterm
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;
+X-TerminalArgExec=-e
+X-TerminalArgTitle=--title=
+X-TerminalArgDir=--working-directory=
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New window
+Exec=npkterm
